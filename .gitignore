@@ -247,3 +247,15 @@ scripts/lint-mermaid/node_modules/
 # Local triage-duty reports, checkpoint, actions, and inbox
 /.agents/triage-duty/
 .opencode-memory.md
+
+# Bazel
+bazel-*
+
+# spex: generated/local files (only constitution is committed)
+**/.claude/
+**/.agents/
+**/.codex/
+**/.specify/**
+!**/.specify/spex.json
+!**/.specify/memory/
+!**/.specify/memory/constitution.md
