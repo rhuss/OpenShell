@@ -15,6 +15,25 @@ pub fn utc_now_ms() -> Option<i64> {
     i64::try_from(elapsed.as_millis()).ok()
 }
 
+/// Wait until the wall clock reaches `deadline_ms`, in Unix milliseconds.
+///
+/// The clock is read again at least every 30 seconds, so a clock change or a
+/// suspended host does not stretch the wait.
+pub async fn wait_until_ms(deadline_ms: i64) {
+    const RECHECK: Duration = Duration::from_secs(30);
+    loop {
+        let Some(now) = utc_now_ms() else {
+            tokio::time::sleep(RECHECK).await;
+            continue;
+        };
+        let remaining = deadline_ms.saturating_sub(now);
+        if remaining <= 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(remaining.cast_unsigned()).min(RECHECK)).await;
+    }
+}
+
 /// Bound repeated messages by category while allowing a new failure through.
 #[derive(Default)]
 pub struct FailureLog {

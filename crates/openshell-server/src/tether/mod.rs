@@ -3,7 +3,6 @@
 //! Gateway-side outbound tether support.
 
 pub mod enroll;
-#[allow(dead_code)]
 pub mod identity;
 pub mod ingress;
 mod status;
@@ -17,23 +16,26 @@ use openshell_tether::control::{
 use openshell_tether::diagnostics::{FailureLog, utc_now_ms};
 use openshell_tether::enrollment::read_invitation;
 use openshell_tether::retry::{AttemptOutcome, Retry};
-use openshell_tether::revocation::{confirm, withdraw_with_receipt};
+use openshell_tether::revocation::{abandon_delivery, confirm, withdraw_with_receipt};
 use openshell_tether::routes::Routes;
 use openshell_tether::session::{ClientStream, Session, Sessions, StreamPath};
-use openshell_tether::state::{GrantRecord, Record, RevocationEndpoint, RevocationRecord};
+use openshell_tether::state::{
+    GrantRecord, Record, RevocationControl, RevocationEndpoint, RevocationRecord,
+};
 use openshell_tether::store::Store;
 use openshell_tether::transport::{
-    PeerTrust, TransportError, TransportIdentity as LiveTransportIdentity, candidate_deadline, dial,
+    ChannelPurpose, PeerTrust, TransportError, TransportIdentity, candidate_deadline, dial,
 };
-use openshell_tether::wire::{FailureKind, Frame, Operation, PairId, Phase, Side};
+use openshell_tether::wire::{FailureKind, Frame, Operation, PairId, Phase, RouteSnapshot, Side};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use enroll::{GatewayInvitation, confirm_publication, enroll_gateway, publication_ack};
-use ingress::serve_client;
+use ingress::{EvidenceCheck, serve_client};
 use status::GatewayDiagnostics;
 
 /// Run the optional owner control socket and outbound worker until shutdown.
@@ -48,23 +50,23 @@ pub async fn run_gateway(
 
     let control = Control::bind(&store)
         .map_err(|error| Error::config(format!("failed to bind tether control: {error}")))?;
-    let store = Arc::new(Mutex::new(store));
-    let (changes, _) = watch::channel(());
-    let (withdrawn, _) = watch::channel(None);
-    let diagnostics = GatewayDiagnostics::default();
+    let worker = GatewayWorker {
+        state,
+        store: Arc::new(Mutex::new(store)),
+        changes: watch::channel(()).0,
+        withdrawn: watch::channel(None).0,
+        diagnostics: GatewayDiagnostics::default(),
+    };
     tokio::join!(
-        serve_control(
-            control,
-            state.clone(),
-            store.clone(),
-            &changes,
-            &withdrawn,
-            &diagnostics,
-            shutdown.clone()
-        ),
-        connect_and_serve(state, store, &changes, &withdrawn, &diagnostics, shutdown)
+        worker.serve_control(control, shutdown.clone()),
+        worker.connect_and_serve(shutdown)
     );
     Ok(())
+}
+
+/// The current Unix time in milliseconds.
+fn now_ms() -> Result<i64> {
+    utc_now_ms().ok_or_else(|| Error::config("system time is out of range"))
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -85,56 +87,134 @@ async fn wait_for_expiry(expires_at_ms: i64) {
     }
 }
 
-async fn serve_control(
-    mut control: Control,
+/// State shared by the owner control socket and the outbound worker.
+struct GatewayWorker {
     state: Arc<ServerState>,
     store: Arc<Mutex<Store>>,
-    changes: &watch::Sender<()>,
-    withdrawn: &watch::Sender<Option<PairId>>,
-    diagnostics: &GatewayDiagnostics,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let mut approvals = JoinSet::new();
-    loop {
-        let request = tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut shutdown) => break,
-            request = control.next() => match request {
-                Ok(request) => request,
-                Err(error) => {
-                    tracing::debug!(%error, "tether owner control request failed");
+    /// Signals that the saved grant or its routes changed.
+    changes: watch::Sender<()>,
+    /// The pairing being withdrawn. It is published before the withdrawal is
+    /// saved so that live streams stop at once.
+    withdrawn: watch::Sender<Option<PairId>>,
+    diagnostics: GatewayDiagnostics,
+}
+
+/// The connection schedule for one grant and route list, kept across its
+/// sessions so that backoff survives a session that drops at once.
+struct Dialer {
+    grant: GrantRecord,
+    retry: Retry,
+    outcome: AttemptOutcome,
+}
+
+impl Dialer {
+    fn new(grant: GrantRecord, routes: Routes) -> Self {
+        Self {
+            grant,
+            retry: Retry::new(routes),
+            outcome: AttemptOutcome::Disconnected,
+        }
+    }
+
+    fn serves(&self, grant: &GrantRecord) -> bool {
+        same_grant(&self.grant, grant) && self.grant.addresses == grant.addresses
+    }
+
+    /// Record the end of an activated session that lasted `lasted`.
+    fn session_ended(&mut self, lasted: Duration) {
+        self.outcome = AttemptOutcome::Ended { lasted };
+    }
+
+    /// The next address, the wait before dialing it, and the route state.
+    fn next(&mut self) -> (String, Duration, RouteSnapshot) {
+        let (address, delay) = self.retry.next(self.outcome);
+        // A wait that a change interrupts is not extended again by the
+        // session that preceded it.
+        if let AttemptOutcome::Ended { .. } = self.outcome {
+            self.outcome = AttemptOutcome::Disconnected;
+        }
+        (address, delay, self.retry.snapshot())
+    }
+}
+
+impl GatewayWorker {
+    async fn serve_control(&self, mut control: Control, mut shutdown: watch::Receiver<bool>) {
+        let mut approvals = JoinSet::new();
+        loop {
+            let request = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown) => break,
+                request = control.next() => match request {
+                    Ok(request) => request,
+                    Err(error) => {
+                        tracing::debug!(%error, "tether owner control request failed");
+                        continue;
+                    }
+                },
+            };
+            let _ = approvals.try_join_next();
+            if !request.peer.is_owner() {
+                let _ = request.reply.send(control_error(
+                    &request.frame,
+                    FailureKind::PermissionDenied,
+                    "tether control requires the gateway owner",
+                ));
+                continue;
+            }
+            let response = match request.frame.operation {
+                Operation::ApprovalPreview => match approval_inputs(&self.state, &request.frame) {
+                    Ok(inputs) => Frame {
+                        data: Some(inputs.preview),
+                        receipt: Some(inputs.confirmation),
+                        ..request.frame
+                    },
+                    Err(error) => {
+                        control_error(&request.frame, FailureKind::LocalControl, error.to_string())
+                    }
+                },
+                Operation::Approve if approvals.is_empty() => {
+                    let state = self.state.clone();
+                    let store = self.store.clone();
+                    let changes = self.changes.clone();
+                    approvals.spawn(async move {
+                        let response = match approve(&state, &store, &request.frame).await {
+                            Ok(grant) => {
+                                changes.send_replace(());
+                                status_response(&request.frame, Some(&Record::Grant(grant)))
+                            }
+                            Err(error) => control_error(
+                                &request.frame,
+                                FailureKind::LocalControl,
+                                error.to_string(),
+                            ),
+                        };
+                        let _ = request.reply.send(response);
+                    });
                     continue;
                 }
-            },
-        };
-        let _ = approvals.try_join_next();
-        if !request.peer.is_owner() {
-            let _ = request.reply.send(control_error(
-                &request.frame,
-                FailureKind::PermissionDenied,
-                "tether control requires the gateway owner",
-            ));
-            continue;
-        }
-        let response = match request.frame.operation {
-            Operation::ApprovalPreview => match approval_inputs(&state, &request.frame) {
-                Ok(inputs) => Frame {
-                    data: Some(inputs.preview),
-                    receipt: Some(inputs.confirmation),
-                    ..request.frame
-                },
-                Err(error) => {
-                    control_error(&request.frame, FailureKind::LocalControl, error.to_string())
+                Operation::Approve => control_error(
+                    &request.frame,
+                    FailureKind::ResourceExhausted,
+                    "tether approval is already in progress",
+                ),
+                Operation::StatusRequest => {
+                    let store = self.store.lock().await;
+                    match store.read() {
+                        Ok(record) => self.diagnostics.response(&request.frame, record.as_ref()),
+                        Err(error) => control_error(
+                            &request.frame,
+                            FailureKind::Internal,
+                            format!("invalid tether state: {error}"),
+                        ),
+                    }
                 }
-            },
-            Operation::Approve if approvals.is_empty() => {
-                let state = state.clone();
-                let store = store.clone();
-                let changes = changes.clone();
-                approvals.spawn(async move {
-                    let response = match approve(&state, &store, &request.frame).await {
-                        Ok(grant) => {
-                            changes.send_replace(());
+                Operation::AddressUpdate => {
+                    let mut store = self.store.lock().await;
+                    match update_addresses(&mut store, &request.frame) {
+                        Ok((grant, routes_replaced)) => {
+                            if routes_replaced {
+                                self.changes.send_replace(());
+                            }
                             status_response(&request.frame, Some(&Record::Grant(grant)))
                         }
                         Err(error) => control_error(
@@ -142,71 +222,50 @@ async fn serve_control(
                             FailureKind::LocalControl,
                             error.to_string(),
                         ),
+                    }
+                }
+                Operation::Revoke => {
+                    let mut store = self.store.lock().await;
+                    let grant = match store.read() {
+                        Ok(Some(Record::Grant(grant))) => Some(grant),
+                        _ => None,
                     };
-                    let _ = request.reply.send(response);
-                });
-                continue;
-            }
-            Operation::Approve => control_error(
-                &request.frame,
-                FailureKind::ResourceExhausted,
-                "tether approval is already in progress",
-            ),
-            Operation::StatusRequest => {
-                let store = store.lock().await;
-                match store.read() {
-                    Ok(record) => diagnostics.response(&request.frame, record.as_ref()),
-                    Err(error) => control_error(
-                        &request.frame,
-                        FailureKind::Internal,
-                        format!("invalid tether state: {error}"),
-                    ),
-                }
-            }
-            Operation::AddressUpdate => {
-                let mut store = store.lock().await;
-                match update_addresses(&mut store, &request.frame) {
-                    Ok((grant, routes_replaced)) => {
-                        if routes_replaced {
-                            changes.send_replace(());
+                    let result = revoke_gateway(&mut store, &self.withdrawn, &request.frame);
+                    if grant.is_some() {
+                        self.changes.send_replace(());
+                    }
+                    match result {
+                        Ok(response) => {
+                            if let Some(grant) = &grant
+                                && response.pair_id == Some(grant.pairing_id)
+                            {
+                                tether_event(
+                                    grant.pairing_id,
+                                    TetherEvent::Revoked {
+                                        grant,
+                                        initiator: Side::Gateway,
+                                    },
+                                );
+                            }
+                            response
                         }
-                        status_response(&request.frame, Some(&Record::Grant(grant)))
-                    }
-                    Err(error) => {
-                        control_error(&request.frame, FailureKind::LocalControl, error.to_string())
+                        Err(error) => control_error(
+                            &request.frame,
+                            FailureKind::LocalControl,
+                            format!("tether revocation failed: {error}"),
+                        ),
                     }
                 }
-            }
-            Operation::Revoke => {
-                let mut store = store.lock().await;
-                let was_grant = matches!(store.read(), Ok(Some(Record::Grant(_))));
-                let result = revoke_gateway(&mut store, withdrawn, &request.frame);
-                if was_grant {
-                    changes.send_replace(());
-                }
-                match result {
-                    Ok(response) => {
-                        if was_grant && let Some(pair) = response.pair_id {
-                            tether_event(pair, TetherEvent::Revoked);
-                        }
-                        response
-                    }
-                    Err(error) => control_error(
-                        &request.frame,
-                        FailureKind::LocalControl,
-                        format!("tether revocation failed: {error}"),
-                    ),
-                }
-            }
-            _ => control_error(
-                &request.frame,
-                FailureKind::Unsupported,
-                "tether control operation is not implemented",
-            ),
-        };
-        let _ = request.reply.send(response);
+                _ => control_error(
+                    &request.frame,
+                    FailureKind::Unsupported,
+                    "tether control operation is not implemented",
+                ),
+            };
+            let _ = request.reply.send(response);
+        }
+        approvals.shutdown().await;
     }
-    approvals.shutdown().await;
 }
 
 fn revoke_gateway(
@@ -267,11 +326,7 @@ fn approval_inputs(state: &ServerState, frame: &Frame) -> Result<ApprovalInputs>
     let approval = identity::approval(&state.config, &input.user_cert, &input.server_ca)?;
     let preview = serde_json::to_vec(&ApprovalPreview {
         subject: approval.identity.subject.clone(),
-        effective_scope: match approval.effective_scope {
-            identity::EffectiveScope::PlatformAdministrator => "platform administrator",
-            identity::EffectiveScope::WorkspaceUser => "workspace user",
-        }
-        .into(),
+        effective_scope: approval.effective_scope.label().into(),
         source_expires_at_ms: approval.expires_at_ms,
         laptop_fingerprint: hex::encode(record.laptop_transport_leaf_digest),
         addresses: addresses.addresses().to_vec(),
@@ -375,147 +430,611 @@ fn same_grant(current: &GrantRecord, connected: &GrantRecord) -> bool {
         && current.commit_receipt == connected.commit_receipt
 }
 
-async fn connect_and_serve(
-    state: Arc<ServerState>,
-    store: Arc<Mutex<Store>>,
-    notify: &watch::Sender<()>,
-    withdrawn: &watch::Sender<Option<PairId>>,
-    diagnostics: &GatewayDiagnostics,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let mut changes = notify.subscribe();
-    let mut sessions = Sessions::default();
-    while !*shutdown.borrow() {
-        changes.borrow_and_update();
-        let current = {
-            let mut store = store.lock().await;
-            store.flush_withdrawal().and_then(|()| store.read())
-        };
-        match current {
-            Ok(Some(Record::Grant(grant))) if is_dialable(&grant) => {
-                if utc_now_ms().is_some_and(|now| now >= grant.expires_at_ms) {
-                    tether_event(grant.pairing_id, TetherEvent::Expired);
+impl GatewayWorker {
+    async fn connect_and_serve(&self, mut shutdown: watch::Receiver<bool>) {
+        let mut changes = self.changes.subscribe();
+        let mut sessions = Sessions::default();
+        let mut dialer: Option<Dialer> = None;
+        while !*shutdown.borrow() {
+            changes.borrow_and_update();
+            let current = {
+                let mut store = self.store.lock().await;
+                store.flush_withdrawal().and_then(|()| store.read())
+            };
+            match current {
+                Ok(Some(Record::Grant(grant))) if is_dialable(&grant) => {
+                    if utc_now_ms().is_some_and(|now| now >= grant.expires_at_ms) {
+                        tether_event(grant.pairing_id, TetherEvent::Expired);
+                        tokio::select! {
+                            () = wait_for_shutdown(&mut shutdown) => return,
+                            _ = changes.changed() => continue,
+                        }
+                    }
+                    match Routes::parse(&grant.addresses) {
+                        Ok(routes) => {
+                            let mut current = dialer
+                                .take()
+                                .filter(|dialer| dialer.serves(&grant))
+                                .unwrap_or_else(|| Dialer::new(grant.clone(), routes));
+                            if let Err(error) = self
+                                .retry_grant(
+                                    &grant,
+                                    &mut current,
+                                    &mut sessions,
+                                    &mut changes,
+                                    &mut shutdown,
+                                )
+                                .await
+                            {
+                                tracing::debug!(%error, "tether peer session ended");
+                            }
+                            dialer = Some(current);
+                            continue;
+                        }
+                        Err(error) => tracing::warn!(%error, "invalid tether routes"),
+                    }
+                }
+                Ok(Some(Record::Revocation(revoked))) if revoked.control.is_some() => {
+                    match self
+                        .deliver_withdrawal(&revoked, &mut changes, &mut shutdown)
+                        .await
+                    {
+                        Ok(()) => continue,
+                        Err(error) => tracing::warn!(%error, "tether withdrawal delivery failed"),
+                    }
+                }
+                Ok(_) => {
                     tokio::select! {
                         () = wait_for_shutdown(&mut shutdown) => return,
                         _ = changes.changed() => continue,
                     }
                 }
-                match Routes::parse(&grant.addresses) {
-                    Ok(routes) => {
-                        if let Err(error) = retry_grant(
-                            &state,
-                            &store,
-                            &grant,
-                            routes,
-                            &mut sessions,
-                            withdrawn,
-                            diagnostics,
-                            &mut changes,
-                            &mut shutdown,
-                        )
-                        .await
-                        {
-                            tracing::debug!(%error, "tether peer session ended");
+                Err(error) => tracing::warn!(%error, "failed to read the current tether grant"),
+            }
+            tokio::select! {
+                () = wait_for_shutdown(&mut shutdown) => return,
+                _ = changes.changed() => {},
+                () = tokio::time::sleep(Duration::from_secs(1)) => {},
+            }
+        }
+    }
+
+    // Address replacement or shutdown cancels the pending delay and any
+    // in-flight connection. Once healthy, the session itself watches for
+    // withdrawal.
+    async fn retry_grant(
+        &self,
+        grant: &GrantRecord,
+        dialer: &mut Dialer,
+        sessions: &mut Sessions,
+        changes: &mut watch::Receiver<()>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let pair = grant.pairing_id;
+        let mut failed_address: Option<String> = None;
+        let expiry = wait_for_expiry(grant.expires_at_ms);
+        tokio::pin!(expiry);
+        loop {
+            let (address, delay, route) = dialer.next();
+            if let (Some(address), Some(failure)) = (failed_address.take(), route.last_error) {
+                self.diagnostics
+                    .failed(pair, &address, failure, route.next_attempt_at);
+            }
+            self.diagnostics.dialing(pair, route);
+            let result = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => return Ok(()),
+                _ = changes.changed() => return Ok(()),
+                () = &mut expiry => return Ok(()),
+                result = async {
+                    tokio::time::sleep(delay).await;
+                    self.connect_grant(grant, &address).await
+                } => result,
+            };
+            match result {
+                Ok(Some(active)) => {
+                    let started = Instant::now();
+                    let generation = sessions.activate(active.session).map_err(session_error)?;
+                    let session = sessions
+                        .current_mut(generation)
+                        .ok_or_else(|| Error::execution("active tether session disappeared"))?;
+                    let mut announce =
+                        self.diagnostics
+                            .connected(pair, &address, session.observe());
+                    let result = {
+                        let serve = self.serve_session(
+                            session,
+                            active.control,
+                            active.grant,
+                            changes,
+                            shutdown,
+                        );
+                        tokio::pin!(serve);
+                        loop {
+                            tokio::select! {
+                                result = &mut serve => break result,
+                                () = tokio::time::sleep_until(announce.unwrap_or_else(Instant::now)),
+                                    if announce.is_some() =>
+                                {
+                                    self.diagnostics.announce(pair, &address);
+                                    announce = None;
+                                }
+                            }
                         }
+                    };
+                    sessions.end(generation);
+                    self.diagnostics.disconnected(pair, &address);
+                    dialer.session_ended(started.elapsed());
+                    return result;
+                }
+                // The pairing was withdrawn during the exchange. Keep backoff
+                // in case the withdrawal could not be saved and the grant
+                // remains.
+                Ok(None) => {
+                    dialer.outcome = AttemptOutcome::Failed(FailureKind::Interrupted);
+                    self.changes.send_replace(());
+                    return Ok(());
+                }
+                Err(error) => {
+                    failed_address = Some(address);
+                    dialer.outcome = AttemptOutcome::Failed(error.0);
+                    // A peer withdrawal saved during the attempt replaces the
+                    // grant even when its delivery exchange then failed.
+                    if !self.grant_is_current(grant).await {
+                        self.changes.send_replace(());
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn grant_is_current(&self, grant: &GrantRecord) -> bool {
+        if *self.withdrawn.borrow() == Some(grant.pairing_id) {
+            return false;
+        }
+        matches!(
+            dialable_grant(&*self.store.lock().await),
+            Ok(Some(current)) if same_grant(&current, grant)
+        )
+    }
+
+    async fn connect_grant(
+        &self,
+        grant: &GrantRecord,
+        address: &str,
+    ) -> std::result::Result<Option<ActiveSession>, AttemptFailure> {
+        let identity = TransportIdentity::try_from(&grant.gateway_transport_identity)?;
+        let trust = PeerTrust::new(
+            grant.laptop_transport_ca.clone(),
+            grant.laptop_transport_leaf_digest,
+            Some("laptop.tether.invalid"),
+        );
+
+        let deadline = candidate_deadline(Instant::now());
+        let attempt = async {
+            let channel =
+                dial(address, &trust, &identity, ChannelPurpose::Active, deadline).await?;
+            let mut session = Session::open(channel, Side::Gateway, grant.commit_receipt)
+                .await
+                .map_err(AttemptFailure::protocol)?;
+            let (mut control, frame) = first_control(&mut session)
+                .await
+                .map_err(AttemptFailure::protocol)?;
+            let result = {
+                let mut store = self.store.lock().await;
+                let result = self
+                    .process_peer_control(&mut store, grant, &frame)
+                    .map_err(AttemptFailure::protocol)?;
+                if let PeerControl::Published(published) = &result {
+                    if *self.withdrawn.borrow() == Some(published.pairing_id) {
+                        return Ok(None);
+                    }
+                    session
+                        .enable_clients(published.pairing_id, published.commit_receipt)
+                        .map_err(AttemptFailure::protocol)?;
+                }
+                result
+            };
+            match result {
+                PeerControl::Published(grant) => {
+                    let response = publication_ack(&grant, grant.commit_receipt);
+                    write_frame(&mut control, &response)
+                        .await
+                        .map_err(AttemptFailure::protocol)?;
+                    // End our side with the acknowledgement: the laptop drops
+                    // the stream once it reads it, which can reset the stream
+                    // before a later shutdown.
+                    let _ = control.shutdown().await;
+                    session.set_selected_address(address.to_owned());
+                    Ok(Some(ActiveSession {
+                        session,
+                        control,
+                        grant,
+                    }))
+                }
+                PeerControl::Withdrawn(revoked) => {
+                    self.finish_withdrawal(session, control, &revoked, &frame)
+                        .await
+                        .map_err(AttemptFailure::protocol)?;
+                    Ok(None)
+                }
+            }
+        };
+        tokio::time::timeout_at(deadline, attempt)
+            .await
+            .map_err(|_| AttemptFailure(FailureKind::Timeout))?
+    }
+
+    fn process_peer_control(
+        &self,
+        store: &mut Store,
+        expected: &GrantRecord,
+        frame: &Frame,
+    ) -> Result<PeerControl> {
+        let current = dialable_grant(store)?
+            .filter(|current| same_grant(current, expected))
+            .ok_or_else(|| Error::execution("tether grant changed before control exchange"))?;
+        if frame.pair_id != Some(current.pairing_id)
+            || frame.enrollment_id != Some(current.enrollment_id)
+        {
+            return Err(Error::transport("tether control pairing does not match"));
+        }
+        match frame.operation {
+            Operation::Revoke if frame.receipt.is_some_and(|receipt| receipt != [0; 32]) => {
+                self.withdrawn.send_replace(Some(current.pairing_id));
+                let revoked = withdraw_with_receipt(
+                    store,
+                    current.pairing_id,
+                    current.generation,
+                    frame.receipt,
+                )
+                .map_err(|error| Error::execution(format!("tether withdrawal failed: {error}")))?;
+                tether_event(
+                    revoked.pairing_id,
+                    TetherEvent::Revoked {
+                        grant: &current,
+                        initiator: Side::Laptop,
+                    },
+                );
+                Ok(PeerControl::Withdrawn(revoked))
+            }
+            Operation::Published => {
+                confirm_publication(store, frame)?;
+                let published = dialable_grant(store)?.ok_or_else(|| {
+                    Error::execution("tether grant disappeared during activation")
+                })?;
+                Ok(PeerControl::Published(published))
+            }
+            _ => Err(Error::transport(
+                "expected a tether withdrawal or publication receipt",
+            )),
+        }
+    }
+
+    /// Deliver a saved gateway withdrawal to the laptop with backoff until
+    /// it confirms, the record changes, or the withdrawn credential expires.
+    /// After expiry the laptop can no longer use the credential, so the
+    /// delivery obligation is dropped.
+    async fn deliver_withdrawal(
+        &self,
+        revoked: &RevocationRecord,
+        changes: &mut watch::Receiver<()>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let Some(control) = &revoked.control else {
+            return Ok(());
+        };
+        let pair = revoked.pairing_id;
+        let expiry = wait_for_expiry(control.credential_expires_at_ms);
+        tokio::pin!(expiry);
+        let (target, routes) = match DeliveryTarget::new(control) {
+            Ok(target) => target,
+            Err(error) => {
+                tracing::warn!(%error, "tether withdrawal cannot be delivered");
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(shutdown) => return Ok(()),
+                    _ = changes.changed() => return Ok(()),
+                    () = &mut expiry => return self.abandon_delivery(pair).await,
+                }
+            }
+        };
+        let mut retry = Retry::new(routes);
+        let mut outcome = AttemptOutcome::Disconnected;
+        let mut failed_address: Option<String> = None;
+        loop {
+            let (address, delay) = retry.next(outcome);
+            let route = retry.snapshot();
+            if let (Some(address), Some(failure)) = (failed_address.take(), route.last_error) {
+                self.diagnostics
+                    .failed(pair, &address, failure, route.next_attempt_at);
+            }
+            self.diagnostics.dialing(pair, route);
+            let result = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => return Ok(()),
+                _ = changes.changed() => return Ok(()),
+                () = &mut expiry => return self.abandon_delivery(pair).await,
+                result = async {
+                    tokio::time::sleep(delay).await;
+                    self.deliver_to(revoked, control, &target, &address).await
+                } => result,
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    // The laptop's receipt may be saved before a later step
+                    // of the exchange fails.
+                    if !delivery_owed(&*self.store.lock().await, pair) {
+                        return Ok(());
+                    }
+                    failed_address = Some(address);
+                    outcome = AttemptOutcome::Failed(error.0);
+                }
+            }
+        }
+    }
+
+    async fn abandon_delivery(&self, pair: PairId) -> Result<()> {
+        let mut store = self.store.lock().await;
+        if delivery_owed(&store, pair) {
+            abandon_delivery(&mut store, pair).map_err(|error| {
+                Error::execution(format!(
+                    "failed to stop tether withdrawal delivery: {error}"
+                ))
+            })?;
+            tether_event(pair, TetherEvent::DeliveryAbandoned);
+        }
+        Ok(())
+    }
+
+    async fn deliver_to(
+        &self,
+        revoked: &RevocationRecord,
+        control: &RevocationControl,
+        target: &DeliveryTarget,
+        address: &str,
+    ) -> std::result::Result<(), AttemptFailure> {
+        let deadline = candidate_deadline(Instant::now());
+        let attempt = async {
+            let channel = dial(
+                address,
+                &target.trust,
+                &target.identity,
+                ChannelPurpose::Active,
+                deadline,
+            )
+            .await?;
+            let mut session = Session::open(channel, Side::Gateway, control.commit_receipt)
+                .await
+                .map_err(AttemptFailure::protocol)?;
+            let (stream, first) = first_control(&mut session)
+                .await
+                .map_err(AttemptFailure::protocol)?;
+            if first.pair_id != Some(revoked.pairing_id)
+                || first.enrollment_id != Some(revoked.enrollment_id)
+                || !match first.operation {
+                    Operation::Revoke => first.receipt.is_some_and(|id| id != [0; 32]),
+                    Operation::Published => first.receipt == Some(control.commit_receipt),
+                    _ => false,
+                }
+            {
+                return Err(AttemptFailure(FailureKind::Protocol));
+            }
+            self.finish_withdrawal(session, stream, revoked, &first)
+                .await
+                .map_err(AttemptFailure::protocol)
+        };
+        tokio::time::timeout_at(deadline, attempt)
+            .await
+            .map_err(|_| AttemptFailure(FailureKind::Timeout))?
+    }
+
+    async fn finish_withdrawal(
+        &self,
+        mut session: Session,
+        mut stream: ClientStream,
+        revoked: &RevocationRecord,
+        first: &Frame,
+    ) -> Result<()> {
+        let response = revoked.frame(
+            if first.operation == Operation::Revoke && first.receipt == Some(revoked.receipt) {
+                Operation::RevokeAcknowledged
+            } else {
+                Operation::Revoke
+            },
+        );
+        write_frame(&mut stream, &response).await?;
+        stream.shutdown().await.map_err(frame_io)?;
+        drop(stream);
+
+        // Keep the authenticated control identity until the laptop proves
+        // delivery.
+        let (mut stream, proof) = first_control(&mut session).await?;
+        let confirmed = confirm(&mut *self.store.lock().await, &proof)
+            .map_err(|error| Error::execution(format!("tether receipt rejected: {error}")))?;
+        write_frame(&mut stream, &confirmed.frame(Operation::RevokeAcknowledged)).await?;
+        stream.shutdown().await.map_err(frame_io)?;
+        // The laptop closes after reading the response. The candidate
+        // deadline also bounds this wait if the last response is lost.
+        session.closed().await;
+        session.shutdown().await;
+        Ok(())
+    }
+
+    async fn serve_session(
+        &self,
+        session: &mut Session,
+        control: ClientStream,
+        grant: GrantRecord,
+        changes: &mut watch::Receiver<()>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        // All tasks in this set belong to this session's activated generation.
+        // Reap completed clients throughout the session and join the set
+        // before starting another generation.
+        let grant = Arc::new(grant);
+        let evidence = Arc::new(EvidenceCheck::new(self.state.clone(), grant.clone()));
+        let mut clients = JoinSet::new();
+        let client_failures = Arc::new(std::sync::Mutex::new(FailureLog::default()));
+        let mut control_open = true;
+        // The publication on the first control stream is already answered.
+        let monitor = self.serve_peer_control(&grant, control, true);
+        let expiry = wait_for_expiry(grant.expires_at_ms);
+        tokio::pin!(monitor, expiry);
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => {
+                    session.disable_clients();
+                    // Inner connections participate in GatewayConnections::drain.
+                    // Keep the outer transport alive while those clients flush.
+                    while clients.join_next().await.is_some() {}
+                    break Ok(());
+                }
+                () = &mut expiry => break Ok(()),
+                _ = changes.changed() => {
+                    let current = dialable_grant(&*self.store.lock().await);
+                    match current {
+                        Ok(Some(current)) if same_grant(&current, &grant) => {}
+                        Ok(_) => break Ok(()),
+                        Err(error) => break Err(error),
+                    }
+                }
+                control_result = &mut monitor, if control_open => {
+                    match control_result {
+                        Ok(ControlEnd::Closed) => control_open = false,
+                        Ok(ControlEnd::Revoked) => break Ok(()),
+                        Err(error) => break Err(error),
+                    }
+                }
+                Some(_) = clients.join_next(), if !clients.is_empty() => {}
+                stream = session.next() => {
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        Err(error) => break Err(session_error(error)),
+                    };
+                    if stream.path() == StreamPath::Control {
+                        if control_open {
+                            break Err(Error::transport("duplicate tether control stream"));
+                        }
+                        monitor.set(self.serve_peer_control(&grant, stream, false));
+                        control_open = true;
                         continue;
                     }
-                    Err(error) => tracing::warn!(%error, "invalid tether routes"),
+                    let store_guard = self.store.lock().await;
+                    let current = match dialable_grant(&store_guard) {
+                        Ok(Some(current))
+                            if same_grant(&current, &grant)
+                                && matches!(current.phase, Phase::Published | Phase::Active)
+                                && *self.withdrawn.borrow() != Some(grant.pairing_id) => current,
+                        Ok(_) => break Ok(()),
+                        Err(error) => break Err(error),
+                    };
+                    let state = self.state.clone();
+                    let grant = if current.generation == grant.generation {
+                        grant.clone()
+                    } else {
+                        Arc::new(current)
+                    };
+                    let connection = state.gateway_connections.track();
+                    let mut withdrawn = self.withdrawn.subscribe();
+                    let evidence = evidence.clone();
+                    let client_failures = client_failures.clone();
+                    clients.spawn(async move {
+                        let _connection = connection;
+                        let pair = grant.pairing_id;
+                        let admission = withdrawn.clone();
+                        tokio::select! {
+                            biased;
+                            _ = withdrawn.wait_for(|revoked| *revoked == Some(pair)) => {}
+                            result = serve_client(
+                                stream,
+                                state,
+                                grant,
+                                admission,
+                                evidence,
+                                &client_failures,
+                            ) => {
+                                if result.is_err() {
+                                    tracing::debug!("tether client stream ended");
+                                }
+                            }
+                        }
+                    });
                 }
             }
-            Ok(Some(Record::Revocation(revoked))) if revoked.control.is_some() => {
-                let result = tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(&mut shutdown) => return,
-                    _ = changes.changed() => continue,
-                    result = connect_withdrawal(&store, &revoked) => result,
-                };
-                if let Err(error) = result {
-                    tracing::debug!(%error, "tether withdrawal delivery pending");
+        };
+
+        session.close();
+        clients.shutdown().await;
+        session.closed().await;
+        result
+    }
+
+    /// Serve one control stream from the laptop. Each stream carries a single
+    /// request, and the laptop ends its side before it reads the response.
+    async fn serve_peer_control(
+        &self,
+        grant: &GrantRecord,
+        mut stream: ClientStream,
+        answered: bool,
+    ) -> Result<ControlEnd> {
+        if !answered && let Some(frame) = read_frame(&mut stream).await? {
+            let result = self.process_peer_control(&mut *self.store.lock().await, grant, &frame)?;
+            match result {
+                PeerControl::Published(grant) => {
+                    let response = publication_ack(&grant, grant.commit_receipt);
+                    write_frame(&mut stream, &response).await?;
                 }
+                // Tear down every active client before a control-only attempt
+                // delivers the response. This doesn't wait on the peer's reader.
+                PeerControl::Withdrawn(_) => return Ok(ControlEnd::Revoked),
             }
-            Ok(_) => {
-                tokio::select! {
-                    () = wait_for_shutdown(&mut shutdown) => return,
-                    _ = changes.changed() => continue,
-                }
-            }
-            Err(error) => tracing::warn!(%error, "failed to read the current tether grant"),
         }
-        tokio::select! {
-            () = wait_for_shutdown(&mut shutdown) => return,
-            _ = changes.changed() => {},
-            () = tokio::time::sleep(Duration::from_secs(1)) => {},
+        // The laptop drops the stream once it reads the response. Neither its
+        // reset nor a repeated end of our side is a failure.
+        let _ = stream.shutdown().await;
+        match read_frame(&mut stream).await {
+            Ok(Some(_)) => Err(Error::transport(
+                "tether control stream carried a second request",
+            )),
+            Ok(None) | Err(_) => Ok(ControlEnd::Closed),
         }
     }
 }
 
-// Address replacement or shutdown cancels the pending delay and any in-flight
-// connection. Once healthy, the session itself watches for withdrawal.
-#[allow(clippy::too_many_arguments)]
-async fn retry_grant(
-    state: &Arc<ServerState>,
-    store: &Mutex<Store>,
-    grant: &GrantRecord,
-    routes: Routes,
-    sessions: &mut Sessions,
-    withdrawn: &watch::Sender<Option<PairId>>,
-    diagnostics: &GatewayDiagnostics,
-    changes: &mut watch::Receiver<()>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Result<()> {
-    let mut retry = Retry::new(routes);
-    let mut outcome = AttemptOutcome::Disconnected;
-    let mut failed_address: Option<String> = None;
-    let expiry = wait_for_expiry(grant.expires_at_ms);
-    tokio::pin!(expiry);
-    loop {
-        let (address, delay) = retry.next(outcome);
-        let route = retry.snapshot();
-        if let (Some(address), Some(failure)) = (failed_address.take(), route.last_error) {
-            diagnostics.failed(grant.pairing_id, &address, failure, route.next_attempt_at);
-        }
-        diagnostics.dialing(grant.pairing_id, route);
-        let result = tokio::select! {
-            biased;
-            () = wait_for_shutdown(shutdown) => return Ok(()),
-            _ = changes.changed() => return Ok(()),
-            () = &mut expiry => return Ok(()),
-            result = async {
-                tokio::time::sleep(delay).await;
-                connect_grant(store, grant, withdrawn, &address).await
-            } => result,
+/// The retained transport identity and laptop trust for withdrawal delivery.
+struct DeliveryTarget {
+    identity: TransportIdentity,
+    trust: PeerTrust,
+}
+
+impl DeliveryTarget {
+    fn new(control: &RevocationControl) -> Result<(Self, Routes)> {
+        let RevocationEndpoint::Dial(addresses) = &control.endpoint else {
+            return Err(Error::config("invalid gateway withdrawal destination"));
         };
-        match result {
-            Ok(Some(active)) => {
-                retry.next(AttemptOutcome::Connected);
-                let generation = sessions.activate(active.session).map_err(session_error)?;
-                let selected_address = sessions.selected_address();
-                let session = sessions
-                    .current_mut(generation)
-                    .ok_or_else(|| Error::execution("active tether session disappeared"))?;
-                diagnostics.connected(grant.pairing_id, selected_address, session.observe());
-                let result = serve_session(
-                    state,
-                    store,
-                    session,
-                    active.control,
-                    active.grant,
-                    withdrawn,
-                    changes,
-                    shutdown,
-                )
-                .await;
-                sessions.end(generation);
-                diagnostics.disconnected(grant.pairing_id);
-                return result;
-            }
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                failed_address = Some(address);
-                outcome = AttemptOutcome::Failed(error.0);
-            }
-        }
+        let identity = TransportIdentity::try_from(&control.identity).map_err(|error| {
+            Error::config(format!("invalid gateway transport identity: {error}"))
+        })?;
+        let trust = PeerTrust::new(
+            control.peer_ca.as_slice(),
+            control.peer_leaf_digest,
+            Some("laptop.tether.invalid"),
+        );
+        Ok((Self { identity, trust }, Routes::parse(addresses)?))
     }
+}
+
+/// Whether the saved withdrawal of `pair` still waits for the laptop.
+fn delivery_owed(store: &Store, pair: PairId) -> bool {
+    matches!(
+        store.read(),
+        Ok(Some(Record::Revocation(revoked)))
+            if revoked.pairing_id == pair && revoked.control.is_some()
+    )
 }
 
 struct ActiveSession {
@@ -538,111 +1057,9 @@ impl From<TransportError> for AttemptFailure {
     }
 }
 
-async fn connect_grant(
-    store: &Mutex<Store>,
-    grant: &GrantRecord,
-    withdrawn: &watch::Sender<Option<PairId>>,
-    address: &str,
-) -> std::result::Result<Option<ActiveSession>, AttemptFailure> {
-    let identity = LiveTransportIdentity::from_parts(
-        grant.gateway_transport_identity.certificate_der.clone(),
-        grant.gateway_transport_identity.private_key_pkcs8.clone(),
-    )?;
-    let trust = PeerTrust::new(
-        grant.laptop_transport_ca.clone(),
-        grant.laptop_transport_leaf_digest,
-        Some("laptop.tether.invalid"),
-    );
-
-    let deadline = candidate_deadline(tokio::time::Instant::now());
-    let attempt = async {
-        let channel = dial(address, &trust, &identity, Phase::Active, deadline).await?;
-        let mut session = Session::open(channel, Side::Gateway, grant.commit_receipt)
-            .await
-            .map_err(AttemptFailure::protocol)?;
-        let (mut control, frame) = first_control(&mut session)
-            .await
-            .map_err(AttemptFailure::protocol)?;
-        let result = {
-            let mut store = store.lock().await;
-            let result = process_peer_control(&mut store, grant, withdrawn, &frame)
-                .map_err(AttemptFailure::protocol)?;
-            if let PeerControl::Published(published) = &result {
-                if *withdrawn.borrow() == Some(published.pairing_id) {
-                    return Ok(None);
-                }
-                session
-                    .enable_clients(published.pairing_id, published.commit_receipt)
-                    .map_err(AttemptFailure::protocol)?;
-            }
-            result
-        };
-        match result {
-            PeerControl::Published(grant) => {
-                let response = publication_ack(&grant, grant.commit_receipt);
-                write_frame(&mut control, &response)
-                    .await
-                    .map_err(AttemptFailure::protocol)?;
-                session.set_selected_address(address.to_owned());
-                Ok(Some(ActiveSession {
-                    session,
-                    control,
-                    grant,
-                }))
-            }
-            PeerControl::Withdrawn(revoked) => {
-                finish_withdrawal(store, session, control, &revoked, &frame)
-                    .await
-                    .map_err(AttemptFailure::protocol)?;
-                Ok(None)
-            }
-        }
-    };
-    tokio::time::timeout_at(deadline, attempt)
-        .await
-        .map_err(|_| AttemptFailure(FailureKind::Timeout))?
-}
-
 enum PeerControl {
     Published(GrantRecord),
     Withdrawn(RevocationRecord),
-}
-
-fn process_peer_control(
-    store: &mut Store,
-    expected: &GrantRecord,
-    withdrawn: &watch::Sender<Option<PairId>>,
-    frame: &Frame,
-) -> Result<PeerControl> {
-    let current = dialable_grant(store)?
-        .filter(|current| same_grant(current, expected))
-        .ok_or_else(|| Error::execution("tether grant changed before control exchange"))?;
-    if frame.pair_id != Some(current.pairing_id)
-        || frame.enrollment_id != Some(current.enrollment_id)
-    {
-        return Err(Error::transport("tether control pairing does not match"));
-    }
-    match frame.operation {
-        Operation::Revoke if frame.receipt.is_some_and(|receipt| receipt != [0; 32]) => {
-            withdrawn.send_replace(Some(current.pairing_id));
-            let revoked =
-                withdraw_with_receipt(store, current.pairing_id, current.generation, frame.receipt)
-                    .map_err(|error| {
-                        Error::execution(format!("tether withdrawal failed: {error}"))
-                    })?;
-            tether_event(revoked.pairing_id, TetherEvent::Revoked);
-            Ok(PeerControl::Withdrawn(revoked))
-        }
-        Operation::Published => {
-            confirm_publication(store, frame)?;
-            let published = dialable_grant(store)?
-                .ok_or_else(|| Error::execution("tether grant disappeared during activation"))?;
-            Ok(PeerControl::Published(published))
-        }
-        _ => Err(Error::transport(
-            "expected a tether withdrawal or publication receipt",
-        )),
-    }
 }
 
 async fn first_control(session: &mut Session) -> Result<(ClientStream, Frame)> {
@@ -656,252 +1073,26 @@ async fn first_control(session: &mut Session) -> Result<(ClientStream, Frame)> {
     Ok((control, frame))
 }
 
-async fn connect_withdrawal(store: &Mutex<Store>, revoked: &RevocationRecord) -> Result<()> {
-    let Some(control) = &revoked.control else {
-        return Ok(());
-    };
-    let RevocationEndpoint::Dial(addresses) = &control.endpoint else {
-        return Err(Error::config("invalid gateway withdrawal destination"));
-    };
-    let identity = LiveTransportIdentity::from_parts(
-        control.identity.certificate_der.clone(),
-        control.identity.private_key_pkcs8.clone(),
-    )
-    .map_err(|error| Error::config(format!("invalid gateway transport identity: {error}")))?;
-    let trust = PeerTrust::new(
-        control.peer_ca.as_slice(),
-        control.peer_leaf_digest,
-        Some("laptop.tether.invalid"),
-    );
-
-    let mut last_error = Error::config("tether withdrawal has no destinations");
-    let routes = Routes::parse(addresses)?;
-    for address in routes.addresses() {
-        let deadline = candidate_deadline(tokio::time::Instant::now());
-        let attempt = async {
-            let channel = dial(address, &trust, &identity, Phase::Active, deadline)
-                .await
-                .map_err(|error| Error::transport(format!("tether connection failed: {error}")))?;
-            let mut session = Session::open(channel, Side::Gateway, control.commit_receipt)
-                .await
-                .map_err(session_error)?;
-            let (stream, first) = first_control(&mut session).await?;
-            if first.pair_id != Some(revoked.pairing_id)
-                || first.enrollment_id != revoked.enrollment_id
-                || !match first.operation {
-                    Operation::Revoke => first.receipt.is_some_and(|id| id != [0; 32]),
-                    Operation::Published => first.receipt == Some(control.commit_receipt),
-                    _ => false,
-                }
-            {
-                return Err(Error::transport("invalid tether withdrawal exchange"));
-            }
-            finish_withdrawal(store, session, stream, revoked, &first).await
-        };
-        match tokio::time::timeout_at(deadline, attempt).await {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) => last_error = error,
-            Err(_) => last_error = Error::transport("tether withdrawal delivery timed out"),
-        }
-    }
-    Err(last_error)
-}
-
-async fn finish_withdrawal(
-    store: &Mutex<Store>,
-    mut session: Session,
-    mut stream: ClientStream,
-    revoked: &RevocationRecord,
-    first: &Frame,
-) -> Result<()> {
-    let response = revoked.frame(
-        if first.operation == Operation::Revoke && first.receipt == revoked.receipt {
-            Operation::RevokeAcknowledged
-        } else {
-            Operation::Revoke
-        },
-    );
-    write_frame(&mut stream, &response).await?;
-    stream.shutdown().await.map_err(frame_io)?;
-    drop(stream);
-
-    // Keep the authenticated control identity until the laptop proves delivery.
-    let (mut stream, proof) = first_control(&mut session).await?;
-    let confirmed = confirm(&mut *store.lock().await, &proof)
-        .map_err(|error| Error::execution(format!("tether receipt rejected: {error}")))?;
-    write_frame(&mut stream, &confirmed.frame(Operation::RevokeAcknowledged)).await?;
-    stream.shutdown().await.map_err(frame_io)?;
-    // The laptop closes after reading the response. The candidate deadline
-    // also bounds this wait if the last response is lost.
-    session.closed().await;
-    session.shutdown().await;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_session(
-    state: &Arc<ServerState>,
-    store: &Mutex<Store>,
-    session: &mut Session,
-    control: ClientStream,
-    grant: GrantRecord,
-    withdrawn: &watch::Sender<Option<PairId>>,
-    changes: &mut watch::Receiver<()>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Result<()> {
-    // All tasks in this set belong to this session's activated generation.
-    // Reap completed clients throughout the session and join the set before
-    // starting another generation.
-    let grant = Arc::new(grant);
-    let mut clients = JoinSet::new();
-    let client_failures = Arc::new(std::sync::Mutex::new(FailureLog::default()));
-    let mut control_open = true;
-    let monitor = serve_peer_control(store, &grant, withdrawn, control);
-    let expiry = wait_for_expiry(grant.expires_at_ms);
-    tokio::pin!(monitor, expiry);
-    let result = loop {
-        tokio::select! {
-            biased;
-            () = wait_for_shutdown(shutdown) => {
-                session.disable_clients();
-                // Inner connections participate in GatewayConnections::drain.
-                // Keep the outer transport alive while those clients flush.
-                while clients.join_next().await.is_some() {}
-                break Ok(());
-            }
-            () = &mut expiry => break Ok(()),
-            _ = changes.changed() => {
-                let current = dialable_grant(&*store.lock().await);
-                match current {
-                    Ok(Some(current)) if same_grant(&current, &grant) => {}
-                    Ok(_) => break Ok(()),
-                    Err(error) => break Err(error),
-                }
-            }
-            control_result = &mut monitor, if control_open => {
-                match control_result {
-                    Ok(ControlEnd::Closed) => control_open = false,
-                    Ok(ControlEnd::Revoked) => break Ok(()),
-                    Err(error) => break Err(error),
-                }
-            }
-            Some(_) = clients.join_next(), if !clients.is_empty() => {}
-            stream = session.next() => {
-                let stream = match stream {
-                    Ok(stream) => stream,
-                    Err(error) => break Err(session_error(error)),
-                };
-                if stream.path() == StreamPath::Control {
-                    if control_open {
-                        break Err(Error::transport("duplicate tether control stream"));
-                    }
-                    monitor.set(serve_peer_control(store, &grant, withdrawn, stream));
-                    control_open = true;
-                    continue;
-                }
-                let store_guard = store.lock().await;
-                let current = match dialable_grant(&store_guard) {
-                    Ok(Some(current))
-                        if same_grant(&current, &grant)
-                            && matches!(current.phase, Phase::Published | Phase::Active)
-                            && *withdrawn.borrow() != Some(grant.pairing_id) => current,
-                    Ok(_) => break Ok(()),
-                    Err(error) => break Err(error),
-                };
-                let state = state.clone();
-                let generation = current.generation;
-                let grant = if generation == grant.generation {
-                    grant.clone()
-                } else {
-                    Arc::new(current)
-                };
-                let connection = state.gateway_connections.track();
-                let mut withdrawn = withdrawn.subscribe();
-                let client_failures = client_failures.clone();
-                clients.spawn(async move {
-                    let _connection = connection;
-                    let pair = grant.pairing_id;
-                    let admission = withdrawn.clone();
-                    tokio::select! {
-                        biased;
-                        _ = withdrawn.wait_for(|revoked| *revoked == Some(pair)) => {}
-                        result = serve_client(stream, state, grant, generation, admission, &client_failures) => {
-                            if result.is_err() {
-                                tracing::debug!("tether client stream ended");
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    };
-
-    session.close();
-    clients.shutdown().await;
-    session.closed().await;
-    result
-}
-
 enum ControlEnd {
     Closed,
     Revoked,
-}
-
-async fn serve_peer_control(
-    store: &Mutex<Store>,
-    grant: &GrantRecord,
-    withdrawn: &watch::Sender<Option<PairId>>,
-    mut stream: ClientStream,
-) -> Result<ControlEnd> {
-    while let Some(frame) = read_frame(&mut stream).await? {
-        let result = process_peer_control(&mut *store.lock().await, grant, withdrawn, &frame)?;
-        match result {
-            PeerControl::Published(grant) => {
-                let response = publication_ack(&grant, grant.commit_receipt);
-                write_frame(&mut stream, &response).await?;
-            }
-            // Tear down every active client before a control-only attempt
-            // delivers the response. This doesn't wait on the peer's reader.
-            PeerControl::Withdrawn(_) => return Ok(ControlEnd::Revoked),
-        }
-    }
-    stream.shutdown().await.map_err(frame_io)?;
-    Ok(ControlEnd::Closed)
 }
 
 fn session_error(error: openshell_tether::session::SessionError) -> Error {
     Error::transport(format!("tether session failed: {error}"))
 }
 
+/// Read one control record. `None` means the peer closed the stream cleanly.
 async fn read_frame(stream: &mut ClientStream) -> Result<Option<Frame>> {
-    let mut length = [0; 4];
-    if stream.read(&mut length[..1]).await.map_err(frame_io)? == 0 {
-        return Ok(None);
-    }
-    stream
-        .read_exact(&mut length[1..])
+    openshell_tether::wire::read_frame(stream)
         .await
-        .map_err(frame_io)?;
-    let record_len = u32::from_be_bytes(length) as usize;
-    if record_len == 0 || record_len > openshell_tether::wire::MAX_RECORD_BYTES {
-        return Err(Error::transport("tether frame length is invalid"));
-    }
-    let mut bytes = vec![0; length.len() + record_len];
-    bytes[..length.len()].copy_from_slice(&length);
-    stream
-        .read_exact(&mut bytes[length.len()..])
-        .await
-        .map_err(frame_io)?;
-    openshell_tether::wire::decode(&bytes)
-        .map(Some)
-        .map_err(|error| Error::transport(format!("failed to decode tether frame: {error}")))
+        .map_err(|error| Error::transport(format!("failed to read tether frame: {error}")))
 }
 
 async fn write_frame(stream: &mut ClientStream, frame: &Frame) -> Result<()> {
-    let bytes = openshell_tether::wire::encode(frame)
-        .map_err(|error| Error::transport(format!("failed to encode tether frame: {error}")))?;
-    stream.write_all(&bytes).await.map_err(frame_io)?;
-    stream.flush().await.map_err(frame_io)
+    openshell_tether::wire::write_frame(stream, frame)
+        .await
+        .map_err(|error| Error::transport(format!("failed to send tether frame: {error}")))
 }
 
 fn frame_io(error: std::io::Error) -> Error {

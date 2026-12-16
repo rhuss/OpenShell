@@ -39,6 +39,10 @@ pub enum CryptoError {
     /// The requested operating mode is not verified by this backend.
     #[error("required crypto posture is unavailable")]
     UnsupportedPosture,
+    /// A certificate or certificate request is malformed, carries forbidden
+    /// usage, or does not chain to the expected issuer.
+    #[error("certificate validation failed")]
+    Certificate,
 }
 
 /// Module status, scoped to this backend's operations, not the deployment.

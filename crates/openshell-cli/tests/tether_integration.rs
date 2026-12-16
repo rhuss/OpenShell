@@ -74,7 +74,29 @@ async fn tether_clean_home() -> Result<()> {
     let displayed = String::from_utf8(declined.stderr)?;
     assert!(displayed.contains(SUBJECT));
     assert!(displayed.contains("Scope:"));
-    assert!(displayed.contains("Laptop SHA-256 fingerprint:"));
+    // The laptop shows the fingerprint the gateway owner is asked to confirm.
+    // The invitation file appears before the line is printed, so wait for it.
+    let laptop_fingerprint = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(found) = fixture
+                .listener_log()
+                .lines()
+                .find_map(|line| line.strip_prefix("Laptop SHA-256 fingerprint: "))
+            {
+                return found.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "invite did not show its fingerprint: {}",
+            fixture.listener_log()
+        )
+    })?;
+    assert_eq!(laptop_fingerprint.len(), 64);
+    assert!(displayed.contains(&format!("Laptop SHA-256 fingerprint: {laptop_fingerprint}")));
     assert!(displayed.contains("tether approval declined"));
     assert_eq!(fixture.active_tethers.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.profile_count(), 0);

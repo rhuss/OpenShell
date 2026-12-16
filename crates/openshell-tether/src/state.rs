@@ -2,14 +2,13 @@
 
 //! Versioned tether state records and transition rules.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use serde::{Deserialize, Serialize, Serializer, de::Error as _};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
 
 use crate::Digest;
-use crate::wire::{Generation, PairId, Phase, RevocationStatus};
+use crate::encoding::{binary, fixed, fixed_option};
+use crate::wire::{Generation, PairId, Phase, RevocationStatus, Side};
 
 pub const STATE_VERSION: u8 = 1;
 
@@ -20,27 +19,14 @@ pub enum Record {
     Enrollment(EnrollmentRecord),
     Grant(GrantRecord),
     ListenerState(ListenerStateRecord),
-    Registration(RegistrationRecord),
     Revocation(RevocationRecord),
 }
 
 impl Record {
     #[must_use]
-    pub fn kind(&self) -> RecordKind {
-        match self {
-            Self::Invitation(_) => RecordKind::Invitation,
-            Self::Enrollment(_) => RecordKind::Enrollment,
-            Self::Grant(_) => RecordKind::Grant,
-            Self::ListenerState(_) => RecordKind::ListenerState,
-            Self::Registration(_) => RecordKind::Registration,
-            Self::Revocation(_) => RecordKind::Revocation,
-        }
-    }
-
-    #[must_use]
     pub fn pairing_id(&self) -> Option<PairId> {
         match self {
-            Self::Invitation(_) | Self::Registration(_) => None,
+            Self::Invitation(_) => None,
             Self::Enrollment(record) => Some(record.pairing_id),
             Self::Grant(record) => Some(record.pairing_id),
             Self::ListenerState(record) => Some(record.pairing_id),
@@ -54,7 +40,7 @@ impl Record {
             Self::Grant(record) => Some(record.generation),
             Self::ListenerState(record) => Some(record.generation),
             Self::Revocation(record) => Some(record.generation),
-            Self::Invitation(_) | Self::Enrollment(_) | Self::Registration(_) => None,
+            Self::Invitation(_) | Self::Enrollment(_) => None,
         }
     }
 
@@ -77,25 +63,21 @@ impl Record {
                 nonempty_string(&record.profile_name)?;
                 nonempty_string(&record.client_key_reference)?;
                 nonempty_bytes(&record.gateway_transport_ca)?;
-                if matches!(
-                    record.publication_phase,
-                    Phase::Issued
-                        | Phase::Prepared
-                        | Phase::Committed
-                        | Phase::Published
-                        | Phase::Active
-                ) {
-                    nonempty_bytes(&record.laptop_transport_identity.certificate_der)?;
-                    nonempty_bytes(&record.laptop_transport_identity.private_key_pkcs8)?;
-                    nonempty_string(&record.listen_address)?;
-                    nonempty_string(&record.local_address)?;
-                    nonempty_bytes(&record.public_client_issuer)?;
-                    nonempty_bytes(&record.issued_leaf)?;
-                    nonempty_digest(&record.issued_leaf_digest)?;
-                    nonempty_bytes(&record.server_ca)?;
-                    nonempty_string(&record.subject)?;
-                    positive_time(record.credential_expires_at_ms)?;
-                    nonempty_digest(&record.commit_receipt)?;
+                nonempty_identity(&record.laptop_transport_identity)?;
+                nonempty_string(&record.listen_address)?;
+                nonempty_string(&record.local_address)?;
+                match record.publication_phase {
+                    Phase::Claimed => {}
+                    Phase::Issued | Phase::Committed => {
+                        nonempty_bytes(&record.public_client_issuer)?;
+                        nonempty_bytes(&record.issued_leaf)?;
+                        nonempty_digest(&record.issued_leaf_digest)?;
+                        nonempty_bytes(&record.server_ca)?;
+                        nonempty_string(&record.subject)?;
+                        positive_time(record.credential_expires_at_ms)?;
+                        nonempty_digest(&record.commit_receipt)?;
+                    }
+                    _ => return Err(StateError::InvalidRecord),
                 }
             }
             Self::Grant(record) => {
@@ -129,52 +111,46 @@ impl Record {
                 positive_generation(record.generation)?;
                 nonempty_digest(&record.gateway_transport_leaf_digest)?;
                 nonempty_bytes(&record.gateway_transport_ca)?;
+                nonempty_identity(&record.laptop_transport_identity)?;
                 nonempty_string(&record.listen_address)?;
                 nonempty_string(&record.local_address)?;
-                if !matches!(
-                    record.phase,
-                    Phase::Active | Phase::RevocationPending | Phase::Revoked | Phase::Expired
-                ) {
-                    return Err(StateError::InvalidRecord);
-                }
-            }
-            Self::Registration(record) => {
-                nonempty_bytes(&record.server_ca)?;
-                nonempty_bytes(&record.client_certificate)?;
-                nonempty_string(&record.name)?;
-                nonempty_string(&record.endpoint)?;
-                nonempty_string(&record.auth_mode)?;
-                nonempty_string(&record.client_key_reference)?;
+                nonempty_digest(&record.publication_receipt)?;
+                nonempty_digest(&record.enrollment_id)?;
+                nonempty_bytes(&record.published_leaf)?;
             }
             Self::Revocation(record) => {
                 positive_generation(record.generation)?;
-                nonempty_digest(&record.dedicated_leaf_digest)?;
-                positive_time(record.decided_at_ms)?;
-                if record.status == RevocationStatus::None {
-                    return Err(StateError::InvalidRecord);
+                if let Some(leaf) = &record.dedicated_leaf_digest {
+                    nonempty_digest(leaf)?;
                 }
-                if let Some(control) = &record.control {
-                    let receipt = record.receipt.as_ref().ok_or(StateError::InvalidRecord)?;
-                    nonempty_digest(receipt)?;
-                    nonempty_digest(&control.peer_leaf_digest)?;
-                    nonempty_digest(&control.commit_receipt)?;
-                    nonempty_bytes(&control.peer_ca)?;
-                    nonempty_bytes(&control.identity.certificate_der)?;
-                    nonempty_bytes(&control.identity.private_key_pkcs8)?;
-                    if (record.status == RevocationStatus::Confirmed
-                        && record.side != Some(crate::wire::Side::Laptop))
-                        || !matches!(
-                            (&control.endpoint, record.side),
-                            (
-                                RevocationEndpoint::Dial(_),
-                                Some(crate::wire::Side::Gateway)
-                            ) | (
-                                RevocationEndpoint::Listen { .. },
-                                Some(crate::wire::Side::Laptop)
-                            )
-                        )
-                    {
+                nonempty_digest(&record.receipt)?;
+                nonempty_digest(&record.enrollment_id)?;
+                positive_time(record.decided_at_ms)?;
+                match (record.status, &record.control) {
+                    // Pending always means a delivery obligation remains.
+                    (RevocationStatus::None, _) | (RevocationStatus::Pending, None) => {
                         return Err(StateError::InvalidRecord);
+                    }
+                    (_, None) => {}
+                    (status, Some(control)) => {
+                        nonempty_digest(&control.peer_leaf_digest)?;
+                        nonempty_digest(&control.commit_receipt)?;
+                        nonempty_bytes(&control.peer_ca)?;
+                        nonempty_identity(&control.identity)?;
+                        positive_time(control.credential_expires_at_ms)?;
+                        let endpoint_matches = matches!(
+                            (&control.endpoint, record.side),
+                            (RevocationEndpoint::Dial(_), Side::Gateway)
+                                | (RevocationEndpoint::Listen { .. }, Side::Laptop)
+                        );
+                        // Only the laptop retains its identity after
+                        // confirmation, to finish the delivery exchange.
+                        if !endpoint_matches
+                            || (status == RevocationStatus::Confirmed
+                                && record.side != Side::Laptop)
+                        {
+                            return Err(StateError::InvalidRecord);
+                        }
                     }
                 }
             }
@@ -185,171 +161,173 @@ impl Record {
 
 impl fmt::Debug for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Invitation(_) => "Invitation",
+            Self::Enrollment(_) => "Enrollment",
+            Self::Grant(_) => "Grant",
+            Self::ListenerState(_) => "ListenerState",
+            Self::Revocation(_) => "Revocation",
+        };
         f.debug_struct("Record")
-            .field("kind", &self.kind())
+            .field("kind", &format_args!("{kind}"))
             .field("pairing_id", &self.pairing_id())
             .field("generation", &self.generation())
             .finish_non_exhaustive()
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum RecordKind {
-    Invitation,
-    Enrollment,
-    Grant,
-    ListenerState,
-    Registration,
-    Revocation,
-}
-
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InvitationRecord {
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub invitation_id: Digest,
     pub expires_at_ms: i64,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub secret_digest: Digest,
     #[serde(with = "binary")]
     pub laptop_transport_ca: Vec<u8>,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub laptop_transport_leaf_digest: Digest,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub user_key_digest: Digest,
 }
 
+/// Laptop enrollment from claim until publication.
+///
+/// The laptop advances `publication_phase` from `Claimed` to `Issued` when it
+/// saves the grant material, and to `Committed` when the gateway commits.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EnrollmentRecord {
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub invitation_id: Digest,
     pub pairing_id: PairId,
     pub expires_at_ms: i64,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub gateway_transport_leaf_digest: Digest,
     #[serde(with = "binary")]
     pub gateway_transport_ca: Vec<u8>,
-    #[serde(default)]
-    pub laptop_transport_identity: TransportIdentity,
+    pub laptop_transport_identity: StoredTransportIdentity,
     pub profile_name: String,
     pub client_key_reference: String,
     pub listen_address: String,
-    #[serde(default)]
     pub allow_wildcard: bool,
     pub local_address: String,
     #[serde(with = "binary")]
     pub signing_request: Vec<u8>,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub issuance_receipt: Digest,
     #[serde(with = "binary")]
     pub public_client_issuer: Vec<u8>,
     #[serde(with = "binary")]
     pub issued_leaf: Vec<u8>,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub issued_leaf_digest: Digest,
     #[serde(with = "binary")]
     pub server_ca: Vec<u8>,
     pub subject: String,
     pub publication_phase: Phase,
     pub credential_expires_at_ms: i64,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub commit_receipt: Digest,
+}
+
+impl EnrollmentRecord {
+    /// Whether the gateway committed this enrollment's grant.
+    #[must_use]
+    pub fn committed(&self) -> bool {
+        self.publication_phase == Phase::Committed
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GrantRecord {
     pub pairing_id: PairId,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub enrollment_id: Digest,
     pub generation: Generation,
     pub phase: Phase,
     pub addresses: Vec<String>,
     #[serde(with = "binary")]
     pub laptop_transport_ca: Vec<u8>,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub laptop_transport_leaf_digest: Digest,
-    pub gateway_transport_identity: TransportIdentity,
+    pub gateway_transport_identity: StoredTransportIdentity,
     pub subject: String,
     pub evidence_path: String,
-    #[serde(default, with = "digest_option")]
+    #[serde(default, with = "fixed_option")]
     pub evidence_key_digest: Option<Digest>,
     #[serde(with = "binary")]
     pub public_client_issuer: Vec<u8>,
     #[serde(with = "binary")]
     pub issued_leaf: Vec<u8>,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub issued_leaf_digest: Digest,
     pub expires_at_ms: i64,
     #[serde(with = "binary")]
     pub server_ca: Vec<u8>,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub commit_receipt: Digest,
 }
 
+/// Published laptop pairing served by `tether listen`.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ListenerStateRecord {
     pub pairing_id: PairId,
     pub generation: Generation,
-    pub phase: Phase,
     #[serde(with = "binary")]
     pub gateway_transport_ca: Vec<u8>,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub gateway_transport_leaf_digest: Digest,
-    pub laptop_transport_identity: TransportIdentity,
+    pub laptop_transport_identity: StoredTransportIdentity,
     pub listen_address: String,
-    #[serde(default)]
     pub allow_wildcard: bool,
     pub local_address: String,
-    #[serde(with = "digest_option")]
-    pub revocation_receipt: Option<Digest>,
-    #[serde(default, with = "digest_option")]
-    pub publication_receipt: Option<Digest>,
-    #[serde(default, with = "digest_option")]
-    pub enrollment_id: Option<Digest>,
-    #[serde(default, with = "binary")]
+    #[serde(with = "fixed")]
+    pub publication_receipt: Digest,
+    #[serde(with = "fixed")]
+    pub enrollment_id: Digest,
+    #[serde(with = "binary")]
     pub published_leaf: Vec<u8>,
 }
 
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RegistrationRecord {
-    pub pairing_id: PairId,
-    pub name: String,
-    pub endpoint: String,
-    pub auth_mode: String,
-    #[serde(with = "binary")]
-    pub server_ca: Vec<u8>,
-    #[serde(with = "binary")]
-    pub client_certificate: Vec<u8>,
-    pub client_key_reference: String,
-}
-
+/// Terminal withdrawal of a pairing.
+///
+/// `status` is `Pending` exactly while `control` holds a delivery obligation
+/// to the peer. `Confirmed` means nothing remains owed to the peer, except
+/// that the laptop keeps `control` until its delivery receipt reaches the
+/// gateway.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RevocationRecord {
     pub pairing_id: PairId,
     pub generation: Generation,
-    #[serde(with = "digest")]
-    pub dedicated_leaf_digest: Digest,
+    /// Digest of the withdrawn dedicated client leaf, when this owner holds
+    /// one. A laptop enrollment withdrawn before it received its grant has
+    /// none.
+    #[serde(with = "fixed_option")]
+    pub dedicated_leaf_digest: Option<Digest>,
     pub decided_at_ms: i64,
     pub status: RevocationStatus,
-    #[serde(default, with = "digest_option")]
-    pub receipt: Option<Digest>,
-    #[serde(default, with = "digest_option")]
-    pub enrollment_id: Option<Digest>,
-    #[serde(default)]
-    pub side: Option<crate::wire::Side>,
-    #[serde(default)]
+    #[serde(with = "fixed")]
+    pub receipt: Digest,
+    #[serde(with = "fixed")]
+    pub enrollment_id: Digest,
+    pub side: Side,
     pub control: Option<RevocationControl>,
 }
 
+/// Transport material retained to deliver a withdrawal to the peer.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RevocationControl {
     #[serde(with = "binary")]
     pub peer_ca: Vec<u8>,
-    #[serde(with = "digest")]
+    #[serde(with = "fixed")]
     pub peer_leaf_digest: Digest,
-    pub identity: TransportIdentity,
-    #[serde(with = "digest")]
+    pub identity: StoredTransportIdentity,
+    #[serde(with = "fixed")]
     pub commit_receipt: Digest,
     pub endpoint: RevocationEndpoint,
+    /// Expiry of the withdrawn dedicated credential. Past it the peer can no
+    /// longer use the pairing, so the delivery obligation may be dropped.
+    pub credential_expires_at_ms: i64,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -362,94 +340,117 @@ pub enum RevocationEndpoint {
     },
 }
 
-#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TransportIdentity {
+/// Persisted transport leaf and private key. The transport CA key is never
+/// saved.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StoredTransportIdentity {
     #[serde(with = "binary")]
     pub certificate_der: Vec<u8>,
     #[serde(with = "binary")]
     pub private_key_pkcs8: Vec<u8>,
 }
 
-impl fmt::Debug for TransportIdentity {
+impl fmt::Debug for StoredTransportIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TransportIdentity")
+        f.debug_struct("StoredTransportIdentity")
             .field("certificate_der", &self.certificate_der.len())
             .field("private_key", &"[redacted]")
             .finish()
     }
 }
 
-pub fn validate_transition(current: Option<&Record>, next: &Record) -> Result<(), StateError> {
-    if let Some(Record::Revocation(revoked)) = current {
-        if let Record::Revocation(updated) = next {
-            return if updated.pairing_id == revoked.pairing_id
-                && updated.receipt == revoked.receipt
-                && updated.enrollment_id == revoked.enrollment_id
-                && updated.side == revoked.side
-                && updated.decided_at_ms == revoked.decided_at_ms
-                && updated.dedicated_leaf_digest == revoked.dedicated_leaf_digest
-                && updated.status == RevocationStatus::Confirmed
-                && (updated.control.is_none()
-                    || (revoked.status == RevocationStatus::Pending
-                        && revoked.side == Some(crate::wire::Side::Laptop)
-                        && updated.control == revoked.control))
-            {
-                Ok(())
-            } else {
-                Err(StateError::InvalidTransition)
-            };
+impl From<&crate::transport::TransportIdentity> for StoredTransportIdentity {
+    fn from(identity: &crate::transport::TransportIdentity) -> Self {
+        Self {
+            certificate_der: identity.certificate_der().to_vec(),
+            private_key_pkcs8: identity.private_key_pkcs8(),
         }
-        let fresh = match next {
-            Record::Grant(grant) => {
-                revoked.side != Some(crate::wire::Side::Laptop)
-                    && grant.pairing_id != revoked.pairing_id
-                    && Some(grant.enrollment_id) != revoked.enrollment_id
-            }
-            Record::Invitation(_) => revoked.side == Some(crate::wire::Side::Laptop),
-            _ => false,
-        };
-        return if fresh
-            && (revoked.status == RevocationStatus::Confirmed || revoked.control.is_none())
-        {
-            Ok(())
-        } else {
-            Err(StateError::InvalidTransition)
-        };
     }
+}
 
-    let allowed = match current.map(Record::kind) {
-        None => matches!(
-            next.kind(),
-            RecordKind::Invitation
-                | RecordKind::Grant
-                | RecordKind::ListenerState
-                | RecordKind::Registration
-        ),
-        Some(RecordKind::Invitation) => {
-            matches!(next.kind(), RecordKind::Invitation | RecordKind::Enrollment)
-        }
-        Some(RecordKind::Enrollment) => {
-            matches!(
-                next.kind(),
-                RecordKind::Enrollment | RecordKind::ListenerState
-            )
-        }
-        Some(RecordKind::Grant) => {
-            matches!(next.kind(), RecordKind::Grant | RecordKind::Revocation)
-        }
-        Some(RecordKind::ListenerState | RecordKind::Revocation) => {
-            next.kind() == RecordKind::Revocation
-        }
-        Some(RecordKind::Registration) => next.kind() == RecordKind::Registration,
-    };
-    if !allowed
-        || current.is_some_and(|current| {
-            current.pairing_id().is_some() && current.pairing_id() != next.pairing_id()
-        })
-    {
-        return Err(StateError::InvalidTransition);
+impl TryFrom<&StoredTransportIdentity> for crate::transport::TransportIdentity {
+    type Error = crate::transport::TransportError;
+
+    fn try_from(stored: &StoredTransportIdentity) -> Result<Self, Self::Error> {
+        Self::from_parts(
+            stored.certificate_der.clone(),
+            stored.private_key_pkcs8.clone(),
+        )
     }
-    Ok(())
+}
+
+pub fn validate_transition(current: Option<&Record>, next: &Record) -> Result<(), StateError> {
+    let continues = |current: &Record| current.pairing_id() == next.pairing_id();
+    let allowed = match (current, next) {
+        (None, Record::Invitation(_) | Record::Grant(_) | Record::ListenerState(_))
+        | (Some(Record::Invitation(_)), Record::Invitation(_) | Record::Enrollment(_)) => true,
+        // A fresh invitation may replace an enrollment the gateway never
+        // committed. Callers check that its invitation has expired.
+        (Some(Record::Enrollment(enrollment)), Record::Invitation(_)) => !enrollment.committed(),
+        (
+            Some(current @ Record::Enrollment(_)),
+            Record::Enrollment(_) | Record::ListenerState(_),
+        )
+        | (Some(current @ Record::Grant(_)), Record::Grant(_) | Record::Revocation(_))
+        | (Some(current @ Record::ListenerState(_)), Record::Revocation(_)) => continues(current),
+        // The laptop owner may discard an enrollment the gateway never
+        // committed, or one whose credential expired before the decision.
+        // Nothing usable was published, so nothing remains to deliver.
+        (Some(Record::Enrollment(enrollment)), Record::Revocation(revoked)) => {
+            (!enrollment.committed()
+                || enrollment.credential_expires_at_ms <= revoked.decided_at_ms)
+                && revoked.pairing_id == enrollment.pairing_id
+                && revoked.side == Side::Laptop
+                && revoked.control.is_none()
+        }
+        (Some(Record::Revocation(revoked)), Record::Revocation(updated)) => {
+            revocation_update_allowed(revoked, updated)
+        }
+        (Some(Record::Revocation(revoked)), next) => replaces_revocation(revoked, next),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(StateError::InvalidTransition)
+    }
+}
+
+/// A saved decision only moves to `Confirmed`, keeping its identity. The
+/// laptop may keep its delivery transport across that step; otherwise the
+/// transport is dropped.
+fn revocation_update_allowed(revoked: &RevocationRecord, updated: &RevocationRecord) -> bool {
+    updated.pairing_id == revoked.pairing_id
+        && updated.receipt == revoked.receipt
+        && updated.enrollment_id == revoked.enrollment_id
+        && updated.side == revoked.side
+        && updated.decided_at_ms == revoked.decided_at_ms
+        && updated.dedicated_leaf_digest == revoked.dedicated_leaf_digest
+        && updated.status == RevocationStatus::Confirmed
+        && (updated.control.is_none()
+            || (revoked.status == RevocationStatus::Pending
+                && revoked.side == Side::Laptop
+                && updated.control == revoked.control))
+}
+
+/// A withdrawn pairing gives way to a new enrollment on the same side.
+///
+/// The gateway owner's own decision suffices for a new grant: a pending
+/// delivery to the old laptop is best effort and ends with the replacement.
+/// The laptop starts a new invitation only once no delivery remains pending.
+fn replaces_revocation(revoked: &RevocationRecord, next: &Record) -> bool {
+    match next {
+        Record::Grant(grant) => {
+            revoked.side == Side::Gateway
+                && grant.pairing_id != revoked.pairing_id
+                && grant.enrollment_id != revoked.enrollment_id
+        }
+        Record::Invitation(_) => {
+            revoked.side == Side::Laptop
+                && (revoked.status == RevocationStatus::Confirmed || revoked.control.is_none())
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Error)]
@@ -466,6 +467,11 @@ fn nonempty_digest(digest: &Digest) -> Result<(), StateError> {
     } else {
         Ok(())
     }
+}
+
+fn nonempty_identity(identity: &StoredTransportIdentity) -> Result<(), StateError> {
+    nonempty_bytes(&identity.certificate_der)?;
+    nonempty_bytes(&identity.private_key_pkcs8)
 }
 
 fn nonempty_bytes(bytes: &[u8]) -> Result<(), StateError> {
@@ -500,66 +506,153 @@ fn positive_generation(value: Generation) -> Result<(), StateError> {
     }
 }
 
-mod digest {
+#[cfg(test)]
+mod tests {
     use super::*;
 
-    pub fn serialize<S: Serializer>(value: &Digest, serializer: S) -> Result<S::Ok, S::Error> {
-        BASE64.encode(value).serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Digest, D::Error> {
-        let value = BASE64
-            .decode(String::deserialize(deserializer)?.as_bytes())
-            .map_err(D::Error::custom)?;
-        value
-            .try_into()
-            .map_err(|_| D::Error::custom("digest must be 32 bytes"))
-    }
-}
-
-mod digest_option {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(
-        value: &Option<Digest>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(value) => BASE64.encode(value).serialize(serializer),
-            None => serializer.serialize_none(),
+    fn identity() -> StoredTransportIdentity {
+        StoredTransportIdentity {
+            certificate_der: vec![1],
+            private_key_pkcs8: vec![2],
         }
     }
 
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Digest>, D::Error> {
-        let value = Option::<String>::deserialize(deserializer)?;
-        value
-            .map(|value| {
-                BASE64
-                    .decode(value.as_bytes())
-                    .map_err(D::Error::custom)?
-                    .try_into()
-                    .map_err(|_| D::Error::custom("digest must be 32 bytes"))
-            })
-            .transpose()
-    }
-}
-
-mod binary {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(value: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error> {
-        BASE64.encode(value).serialize(serializer)
+    fn invitation() -> Record {
+        Record::Invitation(InvitationRecord {
+            invitation_id: [1; 32],
+            expires_at_ms: 4_000_000_000_000,
+            secret_digest: [2; 32],
+            laptop_transport_ca: vec![3],
+            laptop_transport_leaf_digest: [4; 32],
+            user_key_digest: [5; 32],
+        })
     }
 
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        BASE64
-            .decode(String::deserialize(deserializer)?.as_bytes())
-            .map_err(D::Error::custom)
+    fn enrollment(phase: Phase) -> EnrollmentRecord {
+        EnrollmentRecord {
+            invitation_id: [1; 32],
+            pairing_id: PairId([9; 16]),
+            expires_at_ms: 4_000_000_000_000,
+            gateway_transport_leaf_digest: [6; 32],
+            gateway_transport_ca: vec![7],
+            laptop_transport_identity: identity(),
+            profile_name: "tether-demo".into(),
+            client_key_reference: "/state/user-key.pem".into(),
+            listen_address: "192.0.2.10:18443".into(),
+            allow_wildcard: false,
+            local_address: "127.0.0.1:17671".into(),
+            signing_request: vec![8],
+            issuance_receipt: [9; 32],
+            public_client_issuer: vec![10],
+            issued_leaf: vec![11],
+            issued_leaf_digest: [12; 32],
+            server_ca: vec![13],
+            subject: "alice".into(),
+            publication_phase: phase,
+            credential_expires_at_ms: 4_000_000_000_000,
+            commit_receipt: [14; 32],
+        }
+    }
+
+    fn revocation(side: Side, control: bool) -> RevocationRecord {
+        RevocationRecord {
+            pairing_id: PairId([9; 16]),
+            generation: 2,
+            dedicated_leaf_digest: Some([12; 32]),
+            decided_at_ms: 1,
+            status: if control {
+                RevocationStatus::Pending
+            } else {
+                RevocationStatus::Confirmed
+            },
+            receipt: [15; 32],
+            enrollment_id: [1; 32],
+            side,
+            control: control.then(|| RevocationControl {
+                peer_ca: vec![16],
+                peer_leaf_digest: [17; 32],
+                identity: identity(),
+                commit_receipt: [14; 32],
+                endpoint: match side {
+                    Side::Gateway => RevocationEndpoint::Dial(vec!["192.0.2.10:18443".into()]),
+                    Side::Laptop => RevocationEndpoint::Listen {
+                        address: "192.0.2.10:18443".into(),
+                        allow_wildcard: false,
+                    },
+                },
+                credential_expires_at_ms: 4_000_000_000_000,
+            }),
+        }
+    }
+
+    #[test]
+    fn tether_enrollment_phases() {
+        for phase in [Phase::Claimed, Phase::Issued, Phase::Committed] {
+            Record::Enrollment(enrollment(phase)).validate().unwrap();
+        }
+        for phase in [Phase::Prepared, Phase::Published, Phase::Active] {
+            assert!(Record::Enrollment(enrollment(phase)).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn tether_enrollment_replacement() {
+        // Only an enrollment the gateway never committed gives way to a new
+        // invitation or to a local discard.
+        for phase in [Phase::Claimed, Phase::Issued] {
+            let current = Record::Enrollment(enrollment(phase));
+            validate_transition(Some(&current), &invitation()).unwrap();
+            validate_transition(
+                Some(&current),
+                &Record::Revocation(revocation(Side::Laptop, false)),
+            )
+            .unwrap();
+        }
+        let committed = Record::Enrollment(enrollment(Phase::Committed));
+        assert!(validate_transition(Some(&committed), &invitation()).is_err());
+        assert!(
+            validate_transition(
+                Some(&committed),
+                &Record::Revocation(revocation(Side::Laptop, false)),
+            )
+            .is_err()
+        );
+        let claimed = Record::Enrollment(enrollment(Phase::Claimed));
+        assert!(
+            validate_transition(
+                Some(&claimed),
+                &Record::Revocation(revocation(Side::Laptop, true)),
+            )
+            .is_err()
+        );
+        // A committed enrollment whose credential expired before the
+        // decision is discarded too.
+        let mut expired = enrollment(Phase::Committed);
+        expired.credential_expires_at_ms = 1;
+        validate_transition(
+            Some(&Record::Enrollment(expired)),
+            &Record::Revocation(revocation(Side::Laptop, false)),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn tether_pending_withdrawal_owes_delivery() {
+        Record::Revocation(revocation(Side::Gateway, true))
+            .validate()
+            .unwrap();
+        Record::Revocation(revocation(Side::Gateway, false))
+            .validate()
+            .unwrap();
+        let mut pending_without_delivery = revocation(Side::Gateway, false);
+        pending_without_delivery.status = RevocationStatus::Pending;
+        assert!(
+            Record::Revocation(pending_without_delivery)
+                .validate()
+                .is_err()
+        );
+        let mut mismatched = revocation(Side::Gateway, true);
+        mismatched.side = Side::Laptop;
+        assert!(Record::Revocation(mismatched).validate().is_err());
     }
 }

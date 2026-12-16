@@ -2,6 +2,9 @@
 
 //! Owner-only persistent storage for one tether state directory.
 
+use openshell_core::config::{
+    OwnerOnlyDirError, validate_owner_only_dir, validate_owner_only_dir_path,
+};
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
@@ -57,7 +60,7 @@ pub struct Store {
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
-enum CrashStage {
+pub(crate) enum CrashStage {
     BeforeWrite,
     AfterWrite,
     AfterRename,
@@ -72,16 +75,11 @@ impl Store {
     }
 
     pub(crate) fn validate_existing_directory(path: &Path) -> Result<()> {
-        validate_directory_path(path)?;
-        let metadata = std::fs::symlink_metadata(path)?;
-        if !metadata.is_dir() {
-            return Err(StoreError::UnsafeState);
-        }
-        validate_directory_metadata(&metadata)
+        validate_owner_only_dir(path).map_err(directory_error)
     }
 
     pub fn open(directory: &Path) -> Result<Self> {
-        validate_directory_path(directory)?;
+        validate_owner_only_dir_path(directory).map_err(directory_error)?;
         create_or_validate_directory(directory)?;
         let lock_path = directory.join(LOCK_FILE);
         let lock = OpenOptions::new()
@@ -156,9 +154,10 @@ impl Store {
         Ok(())
     }
 
+    /// Interrupt the next withdrawal write at `stage`.
     #[cfg(test)]
-    pub(crate) fn fail_next_withdrawal_write(&mut self) {
-        self.withdrawal_crash = Some(CrashStage::BeforeWrite);
+    pub(crate) fn fail_next_withdrawal_write_at(&mut self, stage: CrashStage) {
+        self.withdrawal_crash = Some(stage);
     }
 
     fn state_path(&self) -> PathBuf {
@@ -269,47 +268,25 @@ impl Store {
     }
 }
 
-fn validate_directory_path(directory: &Path) -> Result<()> {
-    if !directory.is_absolute() || directory.file_name().is_none() {
-        return Err(StoreError::UnsafePath);
-    }
-    if directory.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::CurDir | std::path::Component::ParentDir
-        )
-    }) {
-        return Err(StoreError::UnsafePath);
-    }
-    Ok(())
-}
-
 fn create_or_validate_directory(directory: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(directory) {
-        Ok(metadata) => {
-            if !metadata.is_dir() {
-                return Err(StoreError::UnsafeState);
-            }
-            validate_directory_metadata(&metadata)?;
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+    match validate_owner_only_dir(directory) {
+        Err(OwnerOnlyDirError::Io(error)) if error.kind() == ErrorKind::NotFound => {
             let mut builder = DirBuilder::new();
             builder.mode(0o700).recursive(true).create(directory)?;
-            validate_directory_metadata(&std::fs::symlink_metadata(directory)?)?;
+            validate_owner_only_dir(directory).map_err(directory_error)
         }
-        Err(error) => return Err(error.into()),
+        result => result.map_err(directory_error),
     }
-    Ok(())
 }
 
-fn validate_directory_metadata(metadata: &std::fs::Metadata) -> Result<()> {
-    if metadata.uid() != geteuid().as_raw() {
-        return Err(StoreError::UnsafeState);
+fn directory_error(error: OwnerOnlyDirError) -> StoreError {
+    match error {
+        OwnerOnlyDirError::Path => StoreError::UnsafePath,
+        OwnerOnlyDirError::NotDirectory | OwnerOnlyDirError::Owner | OwnerOnlyDirError::Mode => {
+            StoreError::UnsafeState
+        }
+        OwnerOnlyDirError::Io(error) => StoreError::Io(error),
     }
-    if metadata.permissions().mode() & 0o777 != 0o700 {
-        return Err(StoreError::UnsafeState);
-    }
-    Ok(())
 }
 
 fn validate_private_file(path: &Path) -> Result<()> {
@@ -404,12 +381,15 @@ mod tests {
             expires_at_ms: 4_000_000_000_000,
             gateway_transport_leaf_digest: [6; 32],
             gateway_transport_ca: vec![10],
-            laptop_transport_identity: crate::state::TransportIdentity::default(),
+            laptop_transport_identity: crate::state::StoredTransportIdentity {
+                certificate_der: vec![11],
+                private_key_pkcs8: vec![12],
+            },
             profile_name: "tether-demo".into(),
             client_key_reference: "user-key".into(),
-            listen_address: String::new(),
+            listen_address: "192.0.2.10:18443".into(),
             allow_wildcard: false,
-            local_address: String::new(),
+            local_address: "127.0.0.1:17671".into(),
             signing_request: vec![7],
             issuance_receipt: [8; 32],
             public_client_issuer: Vec::new(),

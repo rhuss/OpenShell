@@ -212,7 +212,10 @@ const MAX_INTERCEPTED_GRPC_BODY_SIZE: usize = MAX_GRPC_DECODE_SIZE + 5;
 /// the relay caps rather than by the transport.
 const MAX_HTTP2_CONCURRENT_STREAMS: u32 = 1024;
 
-type PeerIdentityCheck = Arc<dyn Fn() -> Option<Identity> + Send + Sync>;
+/// Revalidates the identity behind a connection's client certificate before
+/// each request. `None` refuses the request.
+pub type PeerIdentityCheck =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Option<Identity>> + Send + Sync>;
 
 /// Multiplexed gRPC/HTTP service.
 #[derive(Clone)]
@@ -1500,14 +1503,10 @@ impl CallerAuthenticator {
         headers: &http::HeaderMap,
         path: &str,
     ) -> Result<Option<Cow<'_, Identity>>, tonic::Status> {
-        let Some(check) = self.peer_identity_check.clone() else {
+        let Some(check) = &self.peer_identity_check else {
             return Ok(self.peer_identity.as_ref().map(Cow::Borrowed));
         };
-        let identity = tokio::task::spawn_blocking(move || check())
-            .await
-            .ok()
-            .flatten();
-        let Some(identity) = identity else {
+        let Some(identity) = check().await else {
             audit::emit_authentication_failure(
                 path,
                 &RequestOrigin::new(self.connection_source, headers),

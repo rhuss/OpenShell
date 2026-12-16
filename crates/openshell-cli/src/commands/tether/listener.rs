@@ -2,29 +2,32 @@
 
 //! Foreground listener for a saved tether pairing.
 
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
-use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_tether::control::{Control, ControlRequest, revoke_stopped};
-use openshell_tether::revocation::{confirm, record_gateway_confirmation, withdraw_with_receipt};
-use openshell_tether::session::Session;
+use openshell_tether::diagnostics::{utc_now_ms, wait_until_ms};
+use openshell_tether::revocation::{
+    abandon_expired_laptop_delivery, confirm, record_gateway_confirmation, withdraw_with_receipt,
+};
+use openshell_tether::session::{MAX_CLIENT_STREAMS, Session};
 use openshell_tether::state::{ListenerStateRecord, Record, RevocationEndpoint, RevocationRecord};
 use openshell_tether::store::Store;
 use openshell_tether::transport::{
-    PeerTrust, TransportIdentity, accept, candidate_deadline, validate_listener,
+    Channel, ChannelPurpose, PeerTrust, TransportIdentity, accept, candidate_deadline,
+    validate_listener,
 };
-use openshell_tether::wire::{FailureKind, Frame, Operation, PairId, Phase, Side};
-use tokio::net::TcpListener;
+use openshell_tether::wire::{FailureKind, Frame, Operation, PairId, Side};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::enroll::{live_transport, parse_local_address, parse_network_address};
+use super::candidates::{Candidates, client_hello, next_connection};
+use super::enroll::{parse_local_address, parse_network_address};
 use super::status::ListenerDiagnostics;
-
-const MAX_CLIENTS: usize = 32;
 
 struct Listener {
     peer: PeerListener,
@@ -46,14 +49,35 @@ struct Exchange {
 }
 
 impl PeerListener {
+    /// Authenticate one network candidate as the paired gateway.
+    async fn verify(&self, socket: TcpStream) -> Result<(Channel, Instant), FailureKind> {
+        let deadline = candidate_deadline(Instant::now());
+        client_hello(&socket).await?;
+        let channel = accept(
+            socket,
+            Some(&self.trust),
+            &self.identity,
+            ChannelPurpose::Active,
+            deadline,
+        )
+        .await
+        .map_err(|error| error.failure())?;
+        Ok((channel, deadline))
+    }
+
+    /// Send `frame` on the first gateway session that completes setup.
     async fn exchange(&self, frame: &Frame, diagnostics: &ListenerDiagnostics) -> Result<Exchange> {
+        let mut candidates = Candidates::new(&self.network, |socket| self.verify(socket));
         loop {
-            let (socket, _) = self.network.accept().await.into_diagnostic()?;
-            let deadline = candidate_deadline(Instant::now());
-            let handshake = async {
-                let channel = accept(socket, &self.trust, &self.identity, Phase::Active, deadline)
-                    .await
-                    .map_err(|error| error.failure())?;
+            let candidate = candidates.next().await.into_diagnostic()?;
+            let (channel, deadline) = match candidate {
+                Ok(verified) => verified,
+                Err(failure) => {
+                    diagnostics.failed(frame.pair_id, failure);
+                    continue;
+                }
+            };
+            let setup = async {
                 let session = Session::open(channel, Side::Laptop, self.commit_receipt)
                     .await
                     .map_err(|_| FailureKind::Protocol)?;
@@ -73,7 +97,7 @@ impl PeerListener {
                     deadline,
                 })
             };
-            match tokio::time::timeout_at(deadline, handshake).await {
+            match tokio::time::timeout_at(deadline, setup).await {
                 Ok(Ok(exchange)) => return Ok(exchange),
                 Ok(Err(failure)) => diagnostics.failed(frame.pair_id, failure),
                 Err(_) => diagnostics.failed(frame.pair_id, FailureKind::Timeout),
@@ -98,7 +122,9 @@ impl PeerListener {
         };
         let address = parse_network_address(address, *allow_wildcard)?;
         let trust = PeerTrust::new(control.peer_ca.as_slice(), control.peer_leaf_digest, None);
-        let identity = live_transport(&control.identity)?;
+        let identity = TransportIdentity::try_from(&control.identity)
+            .into_diagnostic()
+            .wrap_err("invalid saved laptop transport identity")?;
         validate_listener(&trust, &identity)
             .into_diagnostic()
             .wrap_err("invalid saved tether transport identity or peer trust")?;
@@ -115,18 +141,7 @@ impl PeerListener {
 
 impl Listener {
     async fn bind(saved: ListenerStateRecord, diagnostics: &ListenerDiagnostics) -> Result<Self> {
-        if saved.phase != Phase::Active || saved.revocation_receipt.is_some() {
-            return Err(miette!("tether listener requires an active pairing"));
-        }
-        let (Some(enrollment_id), Some(receipt)) = (saved.enrollment_id, saved.publication_receipt)
-        else {
-            return Err(miette!(
-                "saved tether pairing is missing publication proof; enroll again"
-            ));
-        };
-        if saved.published_leaf.is_empty() || enrollment_id == [0; 32] || receipt == [0; 32] {
-            return Err(miette!("saved tether publication proof is invalid"));
-        }
+        let (enrollment_id, receipt) = (saved.enrollment_id, saved.publication_receipt);
         let network_address = parse_network_address(&saved.listen_address, saved.allow_wildcard)?;
         let local_address = parse_local_address(&saved.local_address, network_address.port())?;
         let trust = PeerTrust::new(
@@ -134,7 +149,9 @@ impl Listener {
             saved.gateway_transport_leaf_digest,
             None,
         );
-        let identity = live_transport(&saved.laptop_transport_identity)?;
+        let identity = TransportIdentity::try_from(&saved.laptop_transport_identity)
+            .into_diagnostic()
+            .wrap_err("invalid saved laptop transport identity")?;
         validate_listener(&trust, &identity)
             .into_diagnostic()
             .wrap_err("invalid saved tether transport identity or peer trust")?;
@@ -197,7 +214,7 @@ impl Listener {
                             }
                         }
                     },
-                    socket = self.local.accept() => {
+                    socket = next_connection(&self.local) => {
                         // Fail promptly while unauthenticated or disconnected.
                         drop(socket.into_diagnostic()?);
                     }
@@ -212,18 +229,15 @@ impl Listener {
                     () = &mut shutdown => break true,
                     () = session.closed() => break false,
                     Some(_) = clients.join_next(), if !clients.is_empty() => {}
-                    socket = self.peer.network.accept() => {
+                    socket = next_connection(&self.peer.network) => {
                         // A second candidate cannot replace a live connection.
-                        if let Err(error) = socket {
-                            tracing::debug!(%error, "tether candidate accept failed");
-                        }
+                        drop(socket.into_diagnostic()?);
                     }
-                    socket = self.local.accept() => {
-                        let (mut socket, _) = socket.into_diagnostic()?;
-                        if clients.len() >= MAX_CLIENTS {
+                    socket = next_connection(&self.local) => {
+                        let mut socket = socket.into_diagnostic()?;
+                        if clients.len() >= MAX_CLIENT_STREAMS {
                             continue;
                         }
-                        set_tcp_nodelay_best_effort(&socket);
                         let session = session.clone();
                         clients.spawn(async move {
                             if let Ok(mut stream) = session.client().await {
@@ -274,7 +288,7 @@ async fn bind_network(
                 () = &mut retry => break,
                 socket = async {
                     if let Some(local) = local {
-                        local.accept().await
+                        next_connection(local).await
                     } else {
                         std::future::pending().await
                     }
@@ -282,6 +296,43 @@ async fn bind_network(
             }
         }
         delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
+/// What ended a step of listener work.
+enum Step<T> {
+    Done(T),
+    Shutdown,
+    Revoked,
+}
+
+/// Run `work` while answering owner control requests.
+///
+/// With `until_revoked`, an owner request that leaves the store revoked ends
+/// the step before `work` finishes.
+async fn with_owner<F: Future>(
+    store: &mut Store,
+    owner: &mut Control,
+    diagnostics: &ListenerDiagnostics,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
+    until_revoked: bool,
+    work: F,
+) -> Result<Step<F::Output>> {
+    let mut work = Box::pin(work);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => return Ok(Step::Shutdown),
+            request = owner.next() => {
+                handle_owner_request(store, request, diagnostics);
+                if until_revoked
+                    && matches!(store.read().into_diagnostic()?, Some(Record::Revocation(_)))
+                {
+                    return Ok(Step::Revoked);
+                }
+            }
+            output = &mut work => return Ok(Step::Done(output)),
+        }
     }
 }
 
@@ -298,87 +349,99 @@ pub async fn run_listener(mut store: Store) -> Result<()> {
     tokio::pin!(shutdown);
     let mut owner = Control::bind(&store).into_diagnostic()?;
     let diagnostics = ListenerDiagnostics::default();
-    match store.read().into_diagnostic()? {
-        Some(Record::ListenerState(saved)) => {
-            let listener = {
-                let bind = Listener::bind(saved, &diagnostics);
-                tokio::pin!(bind);
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = &mut shutdown => return Ok(()),
-                        request = owner.next() => {
-                            handle_owner_request(&mut store, request, &diagnostics);
-                            if let Some(Record::Revocation(revoked)) = store.read().into_diagnostic()? {
-                                break Err(revoked);
-                            }
-                        }
-                        result = &mut bind => break Ok(result?),
-                    }
-                }
+    let saved = match store.read().into_diagnostic()? {
+        Some(Record::ListenerState(saved)) => saved,
+        Some(Record::Revocation(record)) if record.side == Side::Laptop => {
+            return Box::pin(run_withdrawal_listener(
+                store,
+                owner,
+                record,
+                shutdown,
+                &diagnostics,
+            ))
+            .await;
+        }
+        _ => {
+            return Err(miette!(
+                "tether listener requires a saved pairing; run tether invite first"
+            ));
+        }
+    };
+
+    let bind = Listener::bind(saved, &diagnostics);
+    let step = with_owner(
+        &mut store,
+        &mut owner,
+        &diagnostics,
+        shutdown.as_mut(),
+        true,
+        bind,
+    )
+    .await?;
+    let listener = match step {
+        Step::Done(listener) => listener?,
+        Step::Shutdown => return Ok(()),
+        Step::Revoked => {
+            let Some(Record::Revocation(revoked)) = store.read().into_diagnostic()? else {
+                return Err(miette!("missing tether withdrawal"));
             };
-            let listener = match listener {
-                Ok(listener) => listener,
-                Err(revoked) => {
-                    return run_withdrawal_listener(store, owner, revoked, shutdown, &diagnostics)
-                        .await;
-                }
+            return Box::pin(run_withdrawal_listener(
+                store,
+                owner,
+                revoked,
+                shutdown,
+                &diagnostics,
+            ))
+            .await;
+        }
+    };
+
+    // The listener stops serving on shutdown itself so live clients drain.
+    let serve = listener.serve(&mut shutdown, &diagnostics);
+    let step = with_owner(
+        &mut store,
+        &mut owner,
+        &diagnostics,
+        pin!(std::future::pending::<()>()),
+        true,
+        serve,
+    )
+    .await?;
+    let remote = match step {
+        Step::Done(served) => {
+            let Some(exchange) = served? else {
+                return Ok(());
             };
-            let remote = {
-                let serve = listener.serve(&mut shutdown, &diagnostics);
-                tokio::pin!(serve);
-                loop {
-                    tokio::select! {
-                        biased;
-                        request = owner.next() => {
-                            handle_owner_request(&mut store, request, &diagnostics);
-                            if matches!(store.read().into_diagnostic()?, Some(Record::Revocation(_))) {
-                                break None;
-                            }
-                        }
-                        result = &mut serve => {
-                            let exchange = result?;
-                            if exchange.is_none() {
-                                return Ok(());
-                            }
-                            break exchange;
-                        }
-                    }
-                }
+            Some(exchange)
+        }
+        Step::Revoked => None,
+        Step::Shutdown => return Ok(()),
+    };
+    let Listener { peer, local, .. } = listener;
+    drop(local);
+    if let Some(exchange) = remote {
+        let response = &exchange.response;
+        let id = response
+            .pair_id
+            .ok_or_else(|| miette!("missing withdrawal pairing"))?;
+        let generation = store
+            .generation()
+            .into_diagnostic()?
+            .ok_or_else(|| miette!("missing withdrawal generation"))?;
+        let result = withdraw_with_receipt(&mut store, id, generation, response.receipt);
+        if let Err(error) = result {
+            tracing::warn!(%error, "failed to persist tether withdrawal");
+        } else {
+            let confirmation = tokio::select! {
+                () = &mut shutdown => return Ok(()),
+                result = confirm_exchange(&mut store, exchange) => result,
             };
-            let Listener { peer, local, .. } = listener;
-            drop(local);
-            if let Some(exchange) = remote {
-                let response = &exchange.response;
-                let id = response
-                    .pair_id
-                    .ok_or_else(|| miette!("missing withdrawal pairing"))?;
-                let generation = store
-                    .generation()
-                    .into_diagnostic()?
-                    .ok_or_else(|| miette!("missing withdrawal generation"))?;
-                let result = withdraw_with_receipt(&mut store, id, generation, response.receipt);
-                if let Err(error) = result {
-                    tracing::warn!(%error, "failed to persist tether withdrawal");
-                } else {
-                    let confirmation = tokio::select! {
-                        () = &mut shutdown => return Ok(()),
-                        result = confirm_exchange(&mut store, exchange) => result,
-                    };
-                    if confirmation.is_ok() {
-                        return Ok(());
-                    }
-                }
+            if confirmation.is_ok() {
+                return Ok(());
             }
-            serve_pending(store, owner, peer, shutdown, &diagnostics).await
         }
-        Some(Record::Revocation(record)) if record.side == Some(Side::Laptop) => {
-            run_withdrawal_listener(store, owner, record, shutdown, &diagnostics).await
-        }
-        _ => Err(miette!(
-            "tether listener requires a saved pairing; run tether invite first"
-        )),
     }
+    Box::pin(serve_pending(store, owner, peer, shutdown, &diagnostics)).await
 }
 
 async fn run_withdrawal_listener(
@@ -388,23 +451,61 @@ async fn run_withdrawal_listener(
     shutdown: impl Future<Output = ()>,
     diagnostics: &ListenerDiagnostics,
 ) -> Result<()> {
-    if record.control.is_none() {
+    if abandon_expired_delivery(&mut store)? {
         return Ok(());
     }
+    let Some(expires_at_ms) = record.delivery_expires_at_ms() else {
+        eprintln!("Tether pairing revoked. Run tether invite to enroll again.");
+        return Ok(());
+    };
     tokio::pin!(shutdown);
-    let bind = PeerListener::bind_withdrawal(&record, diagnostics);
-    tokio::pin!(bind);
-    let peer = loop {
+    let bind = async {
         tokio::select! {
-            biased;
-            () = &mut shutdown => return Ok(()),
-            request = owner.next() => handle_owner_request(&mut store, request, diagnostics),
-            result = &mut bind => break result?,
+            peer = PeerListener::bind_withdrawal(&record, diagnostics) => Some(peer),
+            () = wait_until_ms(expires_at_ms) => None,
         }
     };
-    serve_pending(store, owner, peer, shutdown, diagnostics).await
+    let step = with_owner(
+        &mut store,
+        &mut owner,
+        diagnostics,
+        shutdown.as_mut(),
+        false,
+        bind,
+    )
+    .await?;
+    match step {
+        Step::Done(Some(peer)) => {
+            Box::pin(serve_pending(store, owner, peer?, shutdown, diagnostics)).await
+        }
+        Step::Done(None) => {
+            abandon_expired_delivery(&mut store)?;
+            Ok(())
+        }
+        Step::Shutdown | Step::Revoked => Ok(()),
+    }
 }
 
+/// Drop a saved laptop withdrawal's delivery obligation once the withdrawn
+/// credential has expired, since the gateway no longer dials that pairing.
+///
+/// Returns whether the obligation was dropped.
+fn abandon_expired_delivery(store: &mut Store) -> Result<bool> {
+    let now = utc_now_ms().ok_or_else(|| miette!("system time is invalid"))?;
+    let abandoned = abandon_expired_laptop_delivery(store, now)
+        .into_diagnostic()
+        .wrap_err("failed to stop tether withdrawal delivery")?
+        .is_some();
+    if abandoned {
+        eprintln!(
+            "Tether withdrawal delivery stopped because the withdrawn credential expired. Run tether invite to enroll again."
+        );
+    }
+    Ok(abandoned)
+}
+
+/// Deliver a saved laptop withdrawal to the gateway until it confirms or
+/// the withdrawn credential expires.
 async fn serve_pending(
     mut store: Store,
     mut owner: Control,
@@ -417,29 +518,52 @@ async fn serve_pending(
     loop {
         if let Err(error) = store.flush_withdrawal() {
             tracing::warn!(%error, "failed to persist tether withdrawal");
-            tokio::select! {
-                () = &mut shutdown => return Ok(()),
-                request = owner.next() => handle_owner_request(&mut store, request, diagnostics),
-                () = tokio::time::sleep(Duration::from_secs(1)) => {},
+            let retry = tokio::time::sleep(Duration::from_secs(1));
+            let step = with_owner(
+                &mut store,
+                &mut owner,
+                diagnostics,
+                shutdown.as_mut(),
+                false,
+                retry,
+            )
+            .await?;
+            if !matches!(step, Step::Done(())) {
+                return Ok(());
             }
             continue;
+        }
+        if abandon_expired_delivery(&mut store)? {
+            return Ok(());
         }
         let Some(Record::Revocation(revoked)) = store.read().into_diagnostic()? else {
             return Err(miette!("missing tether withdrawal"));
         };
-        if revoked.control.is_none() {
+        let Some(expires_at_ms) = revoked.delivery_expires_at_ms() else {
+            eprintln!("Tether pairing revoked. Run tether invite to enroll again.");
             return Ok(());
-        }
+        };
         let frame = revoked.frame(Operation::Revoke);
-        let connect = peer.exchange(&frame, diagnostics);
-        tokio::pin!(connect);
-        let exchange = loop {
+        let connect = async {
             tokio::select! {
-                biased;
-                () = &mut shutdown => return Ok(()),
-                request = owner.next() => handle_owner_request(&mut store, request, diagnostics),
-                result = &mut connect => break result?,
+                exchange = peer.exchange(&frame, diagnostics) => Some(exchange),
+                () = wait_until_ms(expires_at_ms) => None,
             }
+        };
+        let step = with_owner(
+            &mut store,
+            &mut owner,
+            diagnostics,
+            shutdown.as_mut(),
+            false,
+            connect,
+        )
+        .await?;
+        let exchange = match step {
+            Step::Done(Some(exchange)) => exchange?,
+            // The next pass drops the expired obligation.
+            Step::Done(None) => continue,
+            Step::Shutdown | Step::Revoked => return Ok(()),
         };
         let confirmation = tokio::select! {
             () = &mut shutdown => return Ok(()),
@@ -458,10 +582,10 @@ async fn confirm_exchange(store: &mut Store, exchange: Exchange) -> Result<()> {
     };
     let response = exchange.response;
     if response.pair_id != Some(local.pairing_id)
-        || response.enrollment_id != local.enrollment_id
+        || response.enrollment_id != Some(local.enrollment_id)
         || !match response.operation {
             Operation::Revoke => true,
-            Operation::RevokeAcknowledged => response.receipt == local.receipt,
+            Operation::RevokeAcknowledged => response.receipt == Some(local.receipt),
             _ => false,
         }
     {
@@ -529,39 +653,139 @@ fn handle_owner_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openshell_tether::state::TransportIdentity as StoredIdentity;
+    use std::net::SocketAddr;
+
+    use openshell_core::net::connect_tcp_nodelay_best_effort;
+    use openshell_tether::state::StoredTransportIdentity;
     use openshell_tether::transport::dial;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
+
+    struct Pairing {
+        gateway: TransportIdentity,
+        laptop: TransportIdentity,
+        network: SocketAddr,
+        local: SocketAddr,
+        saved: ListenerStateRecord,
+    }
+
+    impl Pairing {
+        async fn new() -> Self {
+            let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
+            let laptop = TransportIdentity::generate(Side::Laptop).unwrap();
+            let network = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (network, local) = (network.local_addr().unwrap(), local.local_addr().unwrap());
+            let saved = ListenerStateRecord {
+                pairing_id: PairId([1; 16]),
+                generation: 1,
+                gateway_transport_ca: gateway.ca_der().to_vec(),
+                gateway_transport_leaf_digest: gateway.leaf_digest(),
+                laptop_transport_identity: StoredTransportIdentity::from(&laptop),
+                listen_address: network.to_string(),
+                allow_wildcard: false,
+                local_address: local.to_string(),
+                publication_receipt: [2; 32],
+                enrollment_id: [3; 32],
+                published_leaf: vec![4],
+            };
+            Self {
+                gateway,
+                laptop,
+                network,
+                local,
+                saved,
+            }
+        }
+
+        /// Bind and serve the listener until the returned sender fires.
+        async fn serve(&self) -> (oneshot::Sender<()>, JoinHandle<Result<Option<Exchange>>>) {
+            let diagnostics = ListenerDiagnostics::default();
+            let listener = Listener::bind(self.saved.clone(), &diagnostics)
+                .await
+                .unwrap();
+            let (stop, stopped) = oneshot::channel();
+            let service = tokio::spawn(async move {
+                listener
+                    .serve(
+                        async {
+                            let _ = stopped.await;
+                        },
+                        &diagnostics,
+                    )
+                    .await
+            });
+            (stop, service)
+        }
+
+        /// Connect as the paired gateway and acknowledge the publication.
+        async fn connect_gateway(&self) -> Session {
+            let trust = PeerTrust::new(
+                self.laptop.ca_der(),
+                self.laptop.leaf_digest(),
+                Some("laptop.tether.invalid"),
+            );
+            let channel = dial(
+                &self.network.to_string(),
+                &trust,
+                &self.gateway,
+                ChannelPurpose::Active,
+                candidate_deadline(Instant::now()),
+            )
+            .await
+            .unwrap();
+            let mut peer = Session::open(channel, Side::Gateway, [2; 32])
+                .await
+                .unwrap();
+            let mut control = peer.next().await.unwrap();
+            let publication = openshell_tether::wire::read_frame(&mut control)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(publication.enrollment_id, Some(self.saved.enrollment_id));
+            assert_eq!(
+                publication.data.as_deref(),
+                Some(self.saved.published_leaf.as_slice())
+            );
+            peer.enable_clients(self.saved.pairing_id, [2; 32]).unwrap();
+            openshell_tether::wire::write_frame(
+                &mut control,
+                &Frame {
+                    operation: Operation::PublicationAcknowledged,
+                    data: None,
+                    ..publication
+                },
+            )
+            .await
+            .unwrap();
+            control.shutdown().await.unwrap();
+            peer
+        }
+
+        /// Connect a local client once the listener admits client streams.
+        async fn local_client(&self, payload: &[u8]) -> TcpStream {
+            loop {
+                let mut socket = connect_tcp_nodelay_best_effort(self.local).await.unwrap();
+                if socket.write_all(payload).await.is_ok() {
+                    let mut probe = [0; 1];
+                    match tokio::time::timeout(Duration::from_millis(50), socket.peek(&mut probe))
+                        .await
+                    {
+                        // A refused client is closed at once.
+                        Ok(Ok(0) | Err(_)) => {}
+                        _ => return socket,
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
 
     #[tokio::test]
     async fn tether_listener_scope() {
-        let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
-        let laptop = TransportIdentity::generate(Side::Laptop).unwrap();
-        let distinct_addresses = async {
-            let network = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            (network.local_addr().unwrap(), local.local_addr().unwrap())
-        };
-        let (network, local) = distinct_addresses.await;
-        let saved = ListenerStateRecord {
-            pairing_id: PairId([1; 16]),
-            generation: 1,
-            phase: Phase::Active,
-            gateway_transport_ca: gateway.ca_der().to_vec(),
-            gateway_transport_leaf_digest: gateway.leaf_digest(),
-            laptop_transport_identity: StoredIdentity {
-                certificate_der: laptop.certificate_der().to_vec(),
-                private_key_pkcs8: laptop.private_key_pkcs8(),
-            },
-            listen_address: network.to_string(),
-            allow_wildcard: false,
-            local_address: local.to_string(),
-            revocation_receipt: None,
-            publication_receipt: Some([2; 32]),
-            enrollment_id: Some([3; 32]),
-            published_leaf: vec![4],
-        };
+        let pairing = Pairing::new().await;
+        let (network, local, saved) = (pairing.network, pairing.local, pairing.saved.clone());
 
         let diagnostics = ListenerDiagnostics::default();
         let busy = TcpListener::bind(local).await.unwrap();
@@ -574,8 +798,8 @@ mod tests {
         };
         assert!(Listener::bind(invalid, &diagnostics).await.is_err());
         let invalid = ListenerStateRecord {
-            laptop_transport_identity: StoredIdentity {
-                certificate_der: laptop.certificate_der().to_vec(),
+            laptop_transport_identity: StoredTransportIdentity {
+                certificate_der: pairing.laptop.certificate_der().to_vec(),
                 private_key_pkcs8: TransportIdentity::generate(Side::Laptop)
                     .unwrap()
                     .private_key_pkcs8(),
@@ -594,9 +818,7 @@ mod tests {
             );
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Ok(mut socket) =
-                    openshell_core::net::connect_tcp_nodelay_best_effort(local).await
-                {
+                if let Ok(mut socket) = connect_tcp_nodelay_best_effort(local).await {
                     assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
                     break;
                 }
@@ -612,81 +834,18 @@ mod tests {
         boot.abort();
         let _ = boot.await;
 
-        let listener = Listener::bind(saved.clone(), &diagnostics).await.unwrap();
-        let (stop, stopped) = oneshot::channel();
-        let service = tokio::spawn(async move {
-            listener
-                .serve(
-                    async {
-                        let _ = stopped.await;
-                    },
-                    &diagnostics,
-                )
-                .await
-        });
+        let (stop, service) = pairing.serve().await;
         let result = tokio::time::timeout(Duration::from_secs(8), async {
-            let mut socket = openshell_core::net::connect_tcp_nodelay_best_effort(local)
-                .await
-                .unwrap();
+            let mut socket = connect_tcp_nodelay_best_effort(local).await.unwrap();
             assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
 
-            let trust = PeerTrust::new(
-                laptop.ca_der(),
-                laptop.leaf_digest(),
-                Some("laptop.tether.invalid"),
-            );
-            let channel = dial(
-                &network.to_string(),
-                &trust,
-                &gateway,
-                Phase::Active,
-                candidate_deadline(Instant::now()),
-            )
-            .await
-            .unwrap();
-            let mut peer = Session::open(channel, Side::Gateway, [2; 32])
-                .await
-                .unwrap();
-            let mut control = peer.next().await.unwrap();
-            let mut prefix = [0; 4];
-            control.read_exact(&mut prefix).await.unwrap();
-            let mut request = prefix.to_vec();
-            request.resize(4 + u32::from_be_bytes(prefix) as usize, 0);
-            control.read_exact(&mut request[4..]).await.unwrap();
-            let publication = openshell_tether::decode(&request).unwrap();
-            assert_eq!(publication.enrollment_id, saved.enrollment_id);
-            assert_eq!(
-                publication.data.as_deref(),
-                Some(saved.published_leaf.as_slice())
-            );
-            peer.enable_clients(saved.pairing_id, [2; 32]).unwrap();
-            control
-                .write_all(
-                    &openshell_tether::encode(&Frame {
-                        operation: Operation::PublicationAcknowledged,
-                        data: None,
-                        ..publication
-                    })
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
-            control.shutdown().await.unwrap();
-
+            let mut peer = pairing.connect_gateway().await;
             let local_client = async {
-                loop {
-                    let mut socket = openshell_core::net::connect_tcp_nodelay_best_effort(local)
-                        .await
-                        .unwrap();
-                    let mut reply = [0; 5];
-                    if socket.write_all(b"opaque").await.is_ok()
-                        && socket.read_exact(&mut reply).await.is_ok()
-                    {
-                        assert_eq!(&reply, b"reply");
-                        break socket;
-                    }
-                    tokio::task::yield_now().await;
-                }
+                let mut socket = pairing.local_client(b"opaque").await;
+                let mut reply = [0; 5];
+                socket.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"reply");
+                socket
             };
             let gateway_client = async {
                 let mut client = peer.next().await.unwrap();
@@ -706,5 +865,145 @@ mod tests {
         result.expect("tether lifecycle test timed out");
         TcpListener::bind(local).await.unwrap();
         TcpListener::bind(network).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tether_idle_candidates_do_not_block_gateway() {
+        let pairing = Pairing::new().await;
+        let (stop, service) = pairing.serve().await;
+        let mut idle = Vec::new();
+        for index in 0..48 {
+            let mut socket = connect_tcp_nodelay_best_effort(pairing.network)
+                .await
+                .unwrap();
+            if index % 3 == 0 {
+                // Start a TLS record and stall inside the handshake.
+                socket
+                    .write_all(&[0x16, 0x03, 0x01, 0x02, 0x00])
+                    .await
+                    .unwrap();
+            }
+            idle.push(socket);
+        }
+
+        // Well inside the gateway's own candidate budget.
+        let mut peer = tokio::time::timeout(Duration::from_secs(5), pairing.connect_gateway())
+            .await
+            .expect("idle candidates delayed the paired gateway");
+        let (mut socket, mut client) = tokio::join!(pairing.local_client(b"ping"), async {
+            peer.next().await.unwrap()
+        });
+        let mut payload = [0; 4];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"ping");
+        client.write_all(b"pong").await.unwrap();
+        socket.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"pong");
+
+        drop(idle);
+        peer.shutdown().await;
+        stop.send(()).unwrap();
+        service.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tether_pending_withdrawal_ends_at_expiry() {
+        use openshell_tether::revocation::withdraw;
+        use openshell_tether::wire::RevocationStatus;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pairing = Pairing::new().await;
+        // A dedicated credential that expires in a few seconds.
+        let key = openshell_crypto::pki::generate_keypair().unwrap();
+        let request = openshell_crypto::pki::create_request(&key).unwrap();
+        let verified = openshell_crypto::pki::verify_request(&request).unwrap();
+        let chain =
+            openshell_crypto::pki::issue_client(&verified, "alice", utc_now_ms().unwrap() + 3_000)
+                .unwrap();
+        let saved = ListenerStateRecord {
+            published_leaf: chain.leaf_der,
+            ..pairing.saved.clone()
+        };
+        let mut store = Store::open(directory.path()).unwrap();
+        store
+            .commit(None, &Record::ListenerState(saved.clone()))
+            .unwrap();
+        let pending = withdraw(&mut store, saved.pairing_id, 1).unwrap();
+        assert_eq!(pending.status, RevocationStatus::Pending);
+        let expiry = pending.delivery_expires_at_ms().unwrap();
+
+        // No gateway ever dials an expired pairing, so the listener stops
+        // owing the withdrawal once the credential expires.
+        let owner = Control::bind(&store).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_withdrawal_listener(
+                store,
+                owner,
+                pending.clone(),
+                std::future::pending(),
+                &ListenerDiagnostics::default(),
+            ),
+        )
+        .await
+        .expect("the expired withdrawal kept the listener waiting")
+        .unwrap();
+        assert!(utc_now_ms().unwrap() >= expiry);
+        let Some(Record::Revocation(abandoned)) =
+            Store::open(directory.path()).unwrap().read().unwrap()
+        else {
+            panic!("the withdrawal was not kept");
+        };
+        assert_eq!(abandoned.receipt, pending.receipt);
+        assert_eq!(abandoned.status, RevocationStatus::Confirmed);
+        assert!(abandoned.control.is_none());
+        TcpListener::bind(pairing.network).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tether_interrupted_request_is_not_replayed() {
+        let pairing = Pairing::new().await;
+        let (stop, service) = pairing.serve().await;
+        let mut deliveries = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut first = pairing.connect_gateway().await;
+            let (mut client, mut stream) = tokio::join!(pairing.local_client(b"part-"), async {
+                first.next().await.unwrap()
+            });
+            let mut received = [0; 5];
+            stream.read_exact(&mut received).await.unwrap();
+            deliveries.push(received.to_vec());
+
+            // Sever the tether before the request completes.
+            first.shutdown().await;
+            let mut rest = [0; 1];
+            let closed = tokio::time::timeout(Duration::from_secs(5), client.read(&mut rest))
+                .await
+                .expect("the interrupted client stayed open");
+            assert!(matches!(closed, Ok(0) | Err(_)));
+            let _ = client.write_all(b"rest").await;
+
+            let mut second = pairing.connect_gateway().await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), second.next())
+                    .await
+                    .is_err(),
+                "the reconnected tether replayed a client stream"
+            );
+            let (_retry, mut stream) = tokio::join!(pairing.local_client(b"again"), async {
+                second.next().await.unwrap()
+            });
+            let mut received = [0; 5];
+            stream.read_exact(&mut received).await.unwrap();
+            deliveries.push(received.to_vec());
+            second.shutdown().await;
+        })
+        .await;
+        stop.send(()).unwrap();
+        service.await.unwrap().unwrap();
+        result.expect("tether replay test timed out");
+        assert_eq!(deliveries, [b"part-".to_vec(), b"again".to_vec()]);
     }
 }

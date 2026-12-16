@@ -2,12 +2,10 @@
 
 //! Versioned, length-prefixed records for tether enrollment and control.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use serde::de::Error as _;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Maximum JSON record size, excluding the four-byte length prefix.
 pub const MAX_RECORD_BYTES: usize = 65_536;
@@ -29,35 +27,19 @@ pub enum WireError {
     UnsupportedVersion(u8),
     #[error("tether record exceeds the 64 KiB limit")]
     TooLarge,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Side {
     Gateway,
     Laptop,
 }
 
-impl Serialize for Side {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Self::Gateway => "gateway",
-            Self::Laptop => "laptop",
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for Side {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        match value.as_str() {
-            "gateway" => Ok(Self::Gateway),
-            "laptop" => Ok(Self::Laptop),
-            _ => Err(D::Error::custom("unknown tether side")),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     Disabled,
     Inviting,
@@ -78,56 +60,6 @@ pub enum Phase {
     Connected,
 }
 
-impl Serialize for Phase {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Self::Disabled => "disabled",
-            Self::Inviting => "inviting",
-            Self::Claimed => "claimed",
-            Self::Issued => "issued",
-            Self::Prepared => "prepared",
-            Self::Committed => "committed",
-            Self::Published => "published",
-            Self::Active => "active",
-            Self::RevocationPending => "revocation_pending",
-            Self::Revoked => "revoked",
-            Self::Expired => "expired",
-            Self::Stopped => "stopped",
-            Self::Waiting => "waiting",
-            Self::Retrying => "retrying",
-            Self::VerificationFailed => "verification_failed",
-            Self::Incomplete => "incomplete",
-            Self::Connected => "connected",
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for Phase {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        match value.as_str() {
-            "disabled" => Ok(Self::Disabled),
-            "inviting" => Ok(Self::Inviting),
-            "claimed" => Ok(Self::Claimed),
-            "issued" => Ok(Self::Issued),
-            "prepared" => Ok(Self::Prepared),
-            "committed" => Ok(Self::Committed),
-            "published" => Ok(Self::Published),
-            "active" => Ok(Self::Active),
-            "revocation_pending" => Ok(Self::RevocationPending),
-            "revoked" => Ok(Self::Revoked),
-            "expired" => Ok(Self::Expired),
-            "stopped" => Ok(Self::Stopped),
-            "waiting" => Ok(Self::Waiting),
-            "retrying" => Ok(Self::Retrying),
-            "verification_failed" => Ok(Self::VerificationFailed),
-            "incomplete" => Ok(Self::Incomplete),
-            "connected" => Ok(Self::Connected),
-            _ => Err(D::Error::custom("unknown tether phase")),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
@@ -136,7 +68,6 @@ pub enum Operation {
     AddressUpdate,
     Claim,
     ClaimAccepted,
-    Resume,
     CertificateRequest,
     Grant,
     Prepared,
@@ -175,87 +106,37 @@ impl FailureKind {
     pub fn verification_failed(self) -> bool {
         matches!(self, Self::PeerVerification | Self::Protocol)
     }
+}
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Timeout => "timeout",
-            Self::Dns => "dns",
-            Self::Connect => "connect",
-            Self::Tls => "tls",
-            Self::PeerVerification => "peer_verification",
-            Self::Protocol => "protocol",
-            Self::Revoked => "revoked",
-            Self::Expired => "expired",
-            Self::Interrupted => "interrupted",
-            Self::LocalControl => "local_control",
-            Self::PermissionDenied => "permission_denied",
-            Self::ResourceExhausted => "resource_exhausted",
-            Self::AddressUnavailable => "address_unavailable",
-            Self::Unsupported => "unsupported",
-            Self::Internal => "internal",
-        }
+/// Display a wire enum by its serialized protocol name.
+fn write_wire_name(value: &impl Serialize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => f.write_str(&name),
+        _ => Err(fmt::Error),
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct PairId(pub [u8; 16]);
-
-impl Serialize for PairId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        BASE64.encode(self.0).serialize(serializer)
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_wire_name(self, f)
     }
 }
 
-impl<'de> Deserialize<'de> for PairId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        let bytes = BASE64.decode(value.as_bytes()).map_err(D::Error::custom)?;
-        let array: [u8; 16] = bytes
-            .try_into()
-            .map_err(|_| D::Error::custom("pair ID must be 16 bytes"))?;
-        Ok(Self(array))
+impl fmt::Display for FailureKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_wire_name(self, f)
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PairId(#[serde(with = "crate::encoding::fixed")] pub [u8; 16]);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RouteSnapshot {
     pub selected_address: Option<String>,
     pub last_error: Option<FailureKind>,
     pub next_attempt_at: Option<i64>,
-}
-
-impl Serialize for RouteSnapshot {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Repr<'a> {
-            selected_address: Option<&'a str>,
-            last_error: Option<FailureKind>,
-            next_attempt_at: Option<i64>,
-        }
-        Repr {
-            selected_address: self.selected_address.as_deref(),
-            last_error: self.last_error,
-            next_attempt_at: self.next_attempt_at,
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for RouteSnapshot {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Repr {
-            selected_address: Option<String>,
-            last_error: Option<FailureKind>,
-            next_attempt_at: Option<i64>,
-        }
-        let repr = Repr::deserialize(deserializer)?;
-        Ok(Self {
-            selected_address: repr.selected_address,
-            last_error: repr.last_error,
-            next_attempt_at: repr.next_attempt_at,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -271,7 +152,7 @@ pub struct Status {
     pub side: Side,
     pub state: Phase,
     pub pairing_id: Option<PairId>,
-    #[serde(default, with = "digest_option")]
+    #[serde(default, with = "crate::encoding::fixed_option")]
     pub peer_fingerprint: Option<[u8; 32]>,
     pub subject: Option<String>,
     pub expires_at: Option<i64>,
@@ -290,15 +171,15 @@ pub struct Frame {
     pub operation: Operation,
     #[serde(default)]
     pub pair_id: Option<PairId>,
-    #[serde(default, with = "digest_option")]
+    #[serde(default, with = "crate::encoding::fixed_option")]
     pub enrollment_id: Option<[u8; 32]>,
     #[serde(default)]
     pub generation: Option<u64>,
-    #[serde(default, with = "digest_option")]
+    #[serde(default, with = "crate::encoding::fixed_option")]
     pub receipt: Option<[u8; 32]>,
     #[serde(default)]
     pub status: Option<Status>,
-    #[serde(default, with = "payload_option")]
+    #[serde(default, with = "crate::encoding::binary_option")]
     pub data: Option<Vec<u8>>,
     #[serde(default)]
     pub failure: Option<FailureKind>,
@@ -308,55 +189,35 @@ pub struct Frame {
 
 pub type Generation = u64;
 
-mod digest_option {
-    use super::*;
-
-    pub fn serialize<S: Serializer, const N: usize>(
-        value: &Option<[u8; N]>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(value) => BASE64.encode(value).serialize(serializer),
-            None => serializer.serialize_none(),
-        }
+/// Read one length-prefixed record.
+///
+/// Returns `None` when the stream ends cleanly before the first byte of a
+/// record. A stream that ends inside a record is an I/O error.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Frame>> {
+    let mut length = [0; 4];
+    if reader.read(&mut length[..1]).await? == 0 {
+        return Ok(None);
     }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>, const N: usize>(
-        deserializer: D,
-    ) -> Result<Option<[u8; N]>, D::Error> {
-        let value = Option::<String>::deserialize(deserializer)?;
-        value
-            .map(|value| {
-                let bytes = BASE64.decode(value.as_bytes()).map_err(D::Error::custom)?;
-                bytes
-                    .try_into()
-                    .map_err(|_| D::Error::custom("binary field has wrong length"))
-            })
-            .transpose()
+    reader.read_exact(&mut length[1..]).await?;
+    let record_len = u32::from_be_bytes(length) as usize;
+    if record_len == 0 {
+        return Err(WireError::Empty);
     }
+    if record_len > MAX_RECORD_BYTES {
+        return Err(WireError::TooLarge);
+    }
+    let mut bytes = vec![0; length.len() + record_len];
+    bytes[..length.len()].copy_from_slice(&length);
+    reader.read_exact(&mut bytes[length.len()..]).await?;
+    decode(&bytes).map(Some)
 }
 
-mod payload_option {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(
-        value: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(value) => BASE64.encode(value).serialize(serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<u8>>, D::Error> {
-        let value = Option::<String>::deserialize(deserializer)?;
-        value
-            .map(|value| BASE64.decode(value.as_bytes()).map_err(D::Error::custom))
-            .transpose()
-    }
+/// Write and flush one length-prefixed record.
+pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> Result<()> {
+    let bytes = encode(frame)?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 pub fn encode(frame: &Frame) -> Result<Vec<u8>> {
@@ -403,14 +264,6 @@ pub fn decode(bytes: &[u8]) -> Result<Frame> {
         return Err(WireError::UnsupportedVersion(version));
     }
     serde_json::from_value(value).map_err(|_| WireError::Malformed)
-}
-
-impl fmt::Display for Operation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value = serde_json::to_value(self).map_err(|_| fmt::Error)?;
-        let name = value.as_str().ok_or(fmt::Error)?;
-        f.write_str(name)
-    }
 }
 
 #[cfg(test)]
@@ -494,5 +347,61 @@ mod tests {
             .to_vec();
         max_frame.extend_from_slice(&max_record);
         assert!(decode(&max_frame).is_ok());
+    }
+
+    #[tokio::test]
+    async fn tether_frame_stream() {
+        let valid = frame();
+        let (mut writer, mut reader) = tokio::io::duplex(MAX_FRAME_BYTES);
+        write_frame(&mut writer, &valid).await.unwrap();
+        write_frame(&mut writer, &valid).await.unwrap();
+        drop(writer);
+        assert_eq!(read_frame(&mut reader).await.unwrap(), Some(valid.clone()));
+        assert_eq!(read_frame(&mut reader).await.unwrap(), Some(valid.clone()));
+        assert_eq!(read_frame(&mut reader).await.unwrap(), None);
+
+        let encoded = encode(&valid).unwrap();
+        let mut truncated = &encoded[..encoded.len() - 1];
+        assert!(matches!(
+            read_frame(&mut truncated).await,
+            Err(WireError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        let mut empty: &[u8] = &[0, 0, 0, 0];
+        assert!(matches!(
+            read_frame(&mut empty).await,
+            Err(WireError::Empty)
+        ));
+        let mut oversized: &[u8] = &[0, 1, 0, 1];
+        assert!(matches!(
+            read_frame(&mut oversized).await,
+            Err(WireError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn tether_wire_names() {
+        assert_eq!(
+            serde_json::to_value(Phase::VerificationFailed).unwrap(),
+            "verification_failed"
+        );
+        assert_eq!(serde_json::to_value(Side::Laptop).unwrap(), "laptop");
+        assert_eq!(
+            serde_json::from_value::<Phase>("revocation_pending".into()).unwrap(),
+            Phase::RevocationPending
+        );
+        assert!(serde_json::from_value::<Side>("router".into()).is_err());
+        assert_eq!(
+            FailureKind::PeerVerification.to_string(),
+            "peer_verification"
+        );
+        assert_eq!(
+            Operation::PublicationAcknowledged.to_string(),
+            "publication_acknowledged"
+        );
+        let pair = PairId([7; 16]);
+        let encoded = serde_json::to_value(pair).unwrap();
+        assert!(encoded.is_string());
+        assert_eq!(serde_json::from_value::<PairId>(encoded).unwrap(), pair);
+        assert!(serde_json::from_value::<PairId>("AAAA".into()).is_err());
     }
 }

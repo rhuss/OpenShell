@@ -10,11 +10,27 @@ use crate::{FailureKind, RouteSnapshot, routes::Routes};
 const ROUND_DELAYS_SECS: [u64; 6] = [5, 10, 20, 40, 80, 120];
 const MAX_DELAY_MS: u64 = 120_000;
 
+/// How long a session must last to reset the short-session schedule.
+///
+/// A session that ends sooner delays the next attempt on a short schedule
+/// of its own, so a peer that drops each session right after activation is
+/// not redialed in a tight loop.
+pub const HEALTHY_SESSION: Duration = Duration::from_secs(30);
+/// The nominal wait after a short session. It doubles for each consecutive
+/// short session, up to [`MAX_SHORT_SESSION_DELAY`].
+pub const SHORT_SESSION_DELAY: Duration = Duration::from_millis(250);
+pub const MAX_SHORT_SESSION_DELAY: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy)]
 pub enum AttemptOutcome {
     Connected,
     Failed(FailureKind),
     Disconnected,
+    /// An activated session ended after `lasted`. Activation proves the
+    /// route, so the connection backoff resets.
+    Ended {
+        lasted: Duration,
+    },
 }
 
 #[derive(Clone)]
@@ -22,6 +38,8 @@ pub struct Retry {
     routes: Routes,
     index: usize,
     failed_rounds: usize,
+    /// Consecutive sessions that ended before [`HEALTHY_SESSION`].
+    short_sessions: u32,
     jitter: RandomState,
     snapshot: RouteSnapshot,
 }
@@ -32,6 +50,7 @@ impl Retry {
             routes,
             index: 0,
             failed_rounds: 0,
+            short_sessions: 0,
             jitter: RandomState::new(),
             snapshot: RouteSnapshot {
                 selected_address: None,
@@ -45,6 +64,11 @@ impl Retry {
     /// On connection, retain the successful address and clear retry state.
     pub fn next(&mut self, outcome: AttemptOutcome) -> (String, Duration) {
         let mut delay = Duration::ZERO;
+        let interrupted = self
+            .snapshot
+            .selected_address
+            .as_ref()
+            .map(|_| FailureKind::Interrupted);
         self.snapshot.last_error = match outcome {
             AttemptOutcome::Connected => {
                 self.failed_rounds = 0;
@@ -52,10 +76,13 @@ impl Retry {
             }
             AttemptOutcome::Disconnected => {
                 self.index = 0;
-                self.snapshot
-                    .selected_address
-                    .as_ref()
-                    .map(|_| FailureKind::Interrupted)
+                interrupted
+            }
+            AttemptOutcome::Ended { lasted } => {
+                self.index = 0;
+                self.failed_rounds = 0;
+                delay = self.short_session_delay(lasted);
+                interrupted
             }
             AttemptOutcome::Failed(kind) => {
                 self.index += 1;
@@ -80,6 +107,24 @@ impl Retry {
                 .and_then(|next| i64::try_from(next.as_millis()).ok()),
         };
         (address, delay)
+    }
+
+    /// The wait after a session that lasted `lasted`: none after a healthy
+    /// session, otherwise between half and all of the nominal short delay.
+    fn short_session_delay(&mut self, lasted: Duration) -> Duration {
+        if lasted >= HEALTHY_SESSION {
+            self.short_sessions = 0;
+            return Duration::ZERO;
+        }
+        let nominal = SHORT_SESSION_DELAY
+            .saturating_mul(1 << self.short_sessions.min(5))
+            .min(MAX_SHORT_SESSION_DELAY);
+        let half = nominal / 2;
+        let spread = u64::try_from(half.as_millis()).unwrap_or(u64::MAX - 1);
+        // Salt the sample so it is independent of the round backoff jitter.
+        let sample = self.jitter.hash_one(("short_session", self.short_sessions)) % (spread + 1);
+        self.short_sessions = self.short_sessions.saturating_add(1);
+        half + Duration::from_millis(sample)
     }
 
     pub fn snapshot(&self) -> RouteSnapshot {
@@ -165,6 +210,70 @@ mod tests {
                 "{values:?}"
             );
         }
+    }
+
+    fn unix_ms() -> i64 {
+        i64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tether_short_session_schedule() {
+        let first = "first:443";
+        let second = "second:443";
+        let mut retry = Retry::new(routes(&[first, second]));
+        retry.next(AttemptOutcome::Disconnected);
+        retry.next(AttemptOutcome::Failed(FailureKind::Connect));
+        assert!(
+            retry.next(AttemptOutcome::Failed(FailureKind::Connect)).1 >= Duration::from_secs(5)
+        );
+        retry.next(AttemptOutcome::Failed(FailureKind::Connect));
+        assert!(
+            retry.next(AttemptOutcome::Failed(FailureKind::Connect)).1 >= Duration::from_secs(10)
+        );
+
+        // Consecutive short sessions wait longer each time on their own
+        // schedule, never on the connection backoff, and restart at the
+        // first address.
+        let short = AttemptOutcome::Ended {
+            lasted: Duration::from_secs(1),
+        };
+        for round in 0..8 {
+            let before = unix_ms();
+            let (address, delay) = retry.next(short);
+            let after = unix_ms();
+            let nominal = (SHORT_SESSION_DELAY * 2_u32.pow(round)).min(MAX_SHORT_SESSION_DELAY);
+            assert_eq!(address, first);
+            assert!(delay >= nominal / 2 && delay <= nominal, "{delay:?}");
+            let snapshot = retry.snapshot();
+            assert_eq!(snapshot.selected_address.as_deref(), Some(first));
+            assert_eq!(snapshot.last_error, Some(FailureKind::Interrupted));
+            let delay_ms = i64::try_from(delay.as_millis()).unwrap();
+            let next = snapshot.next_attempt_at.unwrap();
+            assert!((before + delay_ms..=after + delay_ms).contains(&next));
+        }
+
+        // A short session still proves the route: the next failed round
+        // waits on the first connection backoff step.
+        retry.next(AttemptOutcome::Failed(FailureKind::Connect));
+        let (_, delay) = retry.next(AttemptOutcome::Failed(FailureKind::Connect));
+        assert!(delay >= Duration::from_secs(5) && delay <= Duration::from_secs(6));
+
+        // A healthy session redials at once and restarts the short schedule.
+        let healthy = AttemptOutcome::Ended {
+            lasted: HEALTHY_SESSION,
+        };
+        assert_eq!(retry.next(healthy), (first.into(), Duration::ZERO));
+        assert_eq!(retry.snapshot().last_error, Some(FailureKind::Interrupted));
+        let (_, delay) = retry.next(AttemptOutcome::Ended {
+            lasted: Duration::ZERO,
+        });
+        assert!(delay >= SHORT_SESSION_DELAY / 2 && delay <= SHORT_SESSION_DELAY);
     }
 
     #[tokio::test(start_paused = true)]

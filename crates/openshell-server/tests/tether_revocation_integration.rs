@@ -15,8 +15,10 @@ use openshell_crypto::pki::{self, Certificate, KeyPair};
 use openshell_server::test_support::TetherGateway;
 use openshell_tether::control::request;
 use openshell_tether::session::Session;
-use openshell_tether::state::{GrantRecord, Record, TransportIdentity as StoredIdentity};
-use openshell_tether::transport::{PeerTrust, TransportIdentity, accept, candidate_deadline};
+use openshell_tether::state::{GrantRecord, Record, StoredTransportIdentity};
+use openshell_tether::transport::{
+    ChannelPurpose, PeerTrust, TransportIdentity, accept, candidate_deadline,
+};
 use openshell_tether::{Frame, Operation, PairId, Phase, Side, Store};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose,
@@ -200,10 +202,7 @@ async fn exercise_pairing(enforce_roles: bool) -> Result<()> {
         addresses: vec![network.local_addr()?.to_string()],
         laptop_transport_ca: laptop.ca_der().to_vec(),
         laptop_transport_leaf_digest: laptop.leaf_digest(),
-        gateway_transport_identity: StoredIdentity {
-            certificate_der: gateway_key.certificate_der().to_vec(),
-            private_key_pkcs8: gateway_key.private_key_pkcs8(),
-        },
+        gateway_transport_identity: StoredTransportIdentity::from(&gateway_key),
         subject: "alice".into(),
         evidence_path: dir.path().join("alice.crt").to_string_lossy().into_owned(),
         evidence_key_digest: Some(openshell_crypto::sha256(&user_key.public_key_der())?),
@@ -238,9 +237,9 @@ async fn exercise_pairing(enforce_roles: bool) -> Result<()> {
     let trust = PeerTrust::new(gateway_key.ca_der(), gateway_key.leaf_digest(), None);
     let channel = accept(
         socket,
-        &trust,
+        Some(&trust),
         &laptop,
-        Phase::Active,
+        ChannelPurpose::Active,
         candidate_deadline(Instant::now()),
     )
     .await?;

@@ -14,10 +14,11 @@ use openshell_tether::control::{AddressUpdateRequest, ApprovalPreview, ApproveRe
 use openshell_tether::routes::Routes;
 use openshell_tether::store::Store;
 use openshell_tether::wire::{Frame, Operation, Phase, RevocationStatus, Side};
+use tokio::signal::unix::{SignalKind, signal};
 
-use super::enroll::{FreshInvite, InviteMode, enroll_laptop};
+use super::enroll::{FreshInvite, InviteMode, discard_staging_key, enroll_laptop};
 use super::listener::run_listener;
-use super::status::{self, TetherStatusOutput};
+use super::status::{self, TetherStatusOutput, fingerprint};
 
 #[derive(Debug, Subcommand)]
 pub enum TetherCommand {
@@ -197,7 +198,15 @@ async fn invite(input: InviteArgs) -> Result<()> {
     };
 
     let mut store = open_store(&state_dir)?;
-    let saved = enroll_laptop(&mut store, mode).await?;
+    // Stopping enrollment drops its partial state: an unclaimed staging key,
+    // a staged profile and the profile name reservation.
+    let mut interrupt = signal(SignalKind::interrupt()).into_diagnostic()?;
+    let mut terminate = signal(SignalKind::terminate()).into_diagnostic()?;
+    let saved = tokio::select! {
+        saved = enroll_laptop(&mut store, mode) => saved?,
+        _ = interrupt.recv() => return Err(miette!("tether enrollment interrupted")),
+        _ = terminate.recv() => return Err(miette!("tether enrollment interrupted")),
+    };
     if let Some(name) = name {
         eprintln!(
             "Gateway profile '{name}' is ready at https://{}.",
@@ -288,10 +297,22 @@ async fn revoke(directory: &Path) -> Result<()> {
         .status
         .ok_or_else(|| miette!("missing tether withdrawal status"))?;
     match (status.side, status.revocation) {
-        (Side::Laptop, RevocationStatus::Pending) => Err(miette!(
-            "Local tether access closed. Withdrawal pending gateway confirmation. Retry after the gateway reconnects."
-        )),
-        (_, RevocationStatus::Pending | RevocationStatus::Confirmed) => {
+        (Side::Laptop, RevocationStatus::Pending) => {
+            let expiry = status
+                .expires_at
+                .and_then(|expiry| jiff::Timestamp::from_millisecond(expiry).ok())
+                .map_or_else(
+                    || "the withdrawn credential expires".to_owned(),
+                    |expiry| expiry.to_string(),
+                );
+            Err(miette!(
+                "Local tether access closed. Withdrawal pending gateway confirmation. Keep openshell tether listen --state-dir DIR running until the gateway reconnects. After {expiry}, openshell tether invite can enroll again."
+            ))
+        }
+        (side, RevocationStatus::Pending | RevocationStatus::Confirmed) => {
+            if side == Side::Laptop {
+                discard_staging_key(directory);
+            }
             println!("Tether pairing revoked.");
             Ok(())
         }
@@ -322,7 +343,7 @@ async fn revoke_local(directory: &Path) -> Result<Frame> {
     if status.revocation == RevocationStatus::None {
         eprintln!("Pairing {}", BASE64_STANDARD.encode(pair.0));
         if let Some(peer) = status.peer_fingerprint {
-            eprintln!("Peer SHA-256 fingerprint {}", BASE64_STANDARD.encode(peer));
+            eprintln!("Peer SHA-256 fingerprint {}", fingerprint(&peer));
         }
         eprint!("Revoke this tether pairing? [y/N] ");
         io::stderr().flush().into_diagnostic()?;

@@ -9,6 +9,7 @@ mod helpers;
 use anyhow::{Context as _, Result, ensure};
 use fixture::{Fixture, GATEWAY, SUBJECT};
 use openshell_core::net::connect_tcp_nodelay_best_effort;
+use openshell_tether::transport::CANDIDATE_BUDGET;
 use openshell_tether::wire::Phase;
 use std::process::Stdio;
 use std::time::Duration;
@@ -133,7 +134,6 @@ async fn tether_recovery_trials() -> Result<()> {
     let mut fixture = Fixture::paired().await?;
     let profile = fixture.profile_snapshot()?;
     let mut closures_within_30 = 0;
-    let mut restart_within_150 = 0;
     let mut longest_closure = Duration::ZERO;
     let mut longest_disruption = Duration::ZERO;
     let alternate = fixture.alternate_route().await?;
@@ -156,9 +156,7 @@ async fn tether_recovery_trials() -> Result<()> {
         fixture
             .wait_authenticated_within(Duration::from_secs(150))
             .await?;
-        let elapsed = start.elapsed();
-        restart_within_150 += usize::from(elapsed <= Duration::from_secs(150));
-        longest_disruption = longest_disruption.max(elapsed);
+        longest_disruption = longest_disruption.max(start.elapsed());
         fresh_ssh(&fixture).await?;
 
         fixture.stop_listener().await?;
@@ -167,42 +165,52 @@ async fn tether_recovery_trials() -> Result<()> {
         fixture
             .wait_authenticated_within(Duration::from_secs(150))
             .await?;
-        let elapsed = start.elapsed();
-        restart_within_150 += usize::from(elapsed <= Duration::from_secs(150));
-        longest_disruption = longest_disruption.max(elapsed);
+        longest_disruption = longest_disruption.max(start.elapsed());
         fresh_ssh(&fixture).await?;
     }
 
-    let unreachable = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let failed = unreachable.local_addr()?;
-    let mut stalled = tokio::task::JoinSet::new();
-    stalled.spawn(async move {
-        while let Ok((socket, _)) = unreachable.accept().await {
-            tokio::time::sleep(Duration::from_secs(11)).await;
-            drop(socket);
+    // Each simulated address change lists an unavailable route first. A
+    // refused route fails at once; the stalled route holds every connection
+    // and costs one candidate budget before the gateway tries the next.
+    let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await?
+        .local_addr()?;
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let stalled_route = stalled.local_addr()?;
+    let mut held = tokio::task::JoinSet::new();
+    held.spawn(async move {
+        // Accepted sockets stay open, so every connection to this route stalls.
+        let mut sockets = Vec::new();
+        while let Ok((socket, _)) = stalled.accept().await {
+            sockets.push(socket);
         }
+        drop(sockets);
     });
     let primary = fixture.primary_route();
     let mut current = primary;
-    for _ in 0..5 {
+    let mut stalled_disruption = Duration::ZERO;
+    for cycle in 0..5 {
         let replacement = if current == primary {
             alternate
         } else {
             primary
         };
-        fixture.replace_routes(&[failed, replacement]).await?;
+        let unavailable = if cycle == 0 { stalled_route } else { refused };
+        fixture.replace_routes(&[unavailable, replacement]).await?;
         let start = Instant::now();
         fixture.close_tethers().await?;
         fixture
             .wait_authenticated_within(Duration::from_secs(150))
             .await?;
         let elapsed = start.elapsed();
-        restart_within_150 += usize::from(elapsed <= Duration::from_secs(150));
+        if cycle == 0 {
+            stalled_disruption = elapsed;
+        }
         longest_disruption = longest_disruption.max(elapsed);
         current = replacement;
         fresh_ssh(&fixture).await?;
     }
-    stalled.shutdown().await;
+    held.shutdown().await;
 
     let whoami = fixture
         .run(&["-g", GATEWAY, "whoami", "-o", "json"])
@@ -210,9 +218,17 @@ async fn tether_recovery_trials() -> Result<()> {
     ensure!(whoami.status.success() && String::from_utf8_lossy(&whoami.stdout).contains(SUBJECT));
     assert_eq!(fixture.profile_snapshot()?, profile);
     eprintln!(
-        "Loopback trials: {closures_within_30}/20 forced closures within 30s (max {longest_closure:?}), {restart_within_150}/15 restarts and simulated route changes within 150s (max {longest_disruption:?})."
+        "Loopback trials: {closures_within_30}/20 forced closures within 30s (max {longest_closure:?}), 15 restarts and simulated route changes within 150s (max {longest_disruption:?}, stalled route {stalled_disruption:?})."
     );
     assert!(closures_within_30 >= 19);
-    assert_eq!(restart_within_150, 15);
+    // The stalled route was dialed first and released after one budget.
+    assert!(
+        stalled_disruption >= CANDIDATE_BUDGET,
+        "{stalled_disruption:?}"
+    );
+    assert!(
+        stalled_disruption < CANDIDATE_BUDGET * 2,
+        "{stalled_disruption:?}"
+    );
     Ok(())
 }

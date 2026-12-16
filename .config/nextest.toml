@@ -8,3 +8,9 @@ final-status-level = "fail"
 failure-output = "immediate-final"
 # Print slow test names after 30 seconds and terminate them after two minutes.
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+# tether_recovery_trials runs about fifty forced disconnects, restarts and
+# simulated route changes against a loopback gateway.
+[[profile.ci.overrides]]
+filter = "package(openshell-cli) and test(=tether_recovery_trials)"
+slow-timeout = { period = "60s", terminate-after = 4 }

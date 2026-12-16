@@ -5,15 +5,14 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use openshell_core::{Error, Result};
-use openshell_tether::enrollment::{ClaimPayload, EnrollmentError, GrantPayload, verify_candidate};
+use openshell_tether::enrollment::{ClaimPayload, EnrollmentError, GrantPayload, read_reply};
 use openshell_tether::routes::Routes;
-use openshell_tether::state::{GrantRecord, InvitationRecord, Record, TransportIdentity};
+use openshell_tether::state::{GrantRecord, InvitationRecord, Record, StoredTransportIdentity};
 use openshell_tether::store::Store;
 use openshell_tether::transport::{
-    PeerTrust, TransportIdentity as TransportKey, candidate_deadline, dial,
+    ChannelPurpose, PeerTrust, TransportIdentity, candidate_deadline, dial,
 };
 use openshell_tether::wire::{Frame, Operation, PairId, Phase, Side};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use super::identity::Approval;
@@ -38,13 +37,8 @@ pub async fn enroll_gateway(
     let saved = enrollment_grant(&*store.lock().await, approval, &invitation.record)?;
     let gateway_transport = saved
         .map_or_else(
-            || TransportKey::generate(Side::Gateway),
-            |grant| {
-                TransportKey::from_parts(
-                    grant.gateway_transport_identity.certificate_der,
-                    grant.gateway_transport_identity.private_key_pkcs8,
-                )
-            },
+            || TransportIdentity::generate(Side::Gateway),
+            |grant| TransportIdentity::try_from(&grant.gateway_transport_identity),
         )
         .map_err(|error| Error::config(format!("invalid gateway transport identity: {error}")))?;
     enroll_gateway_with_transport(store, approval, invitation, addresses, gateway_transport).await
@@ -58,10 +52,10 @@ fn enrollment_grant(
     let invitation_id = invitation.invitation_id;
     match store.read().map_err(store_error)? {
         None => Ok(None),
+        // The gateway owner's approval of a new invitation replaces a withdrawn
+        // pairing, including one whose laptop never confirmed the withdrawal.
         Some(Record::Revocation(revoked))
-            if revoked.control.is_none()
-                && revoked.side != Some(Side::Laptop)
-                && revoked.enrollment_id != Some(invitation_id) =>
+            if revoked.side == Side::Gateway && revoked.enrollment_id != invitation_id =>
         {
             Ok(None)
         }
@@ -88,7 +82,7 @@ async fn enroll_gateway_with_transport(
     approval: &Approval,
     invitation: GatewayInvitation,
     addresses: Routes,
-    gateway_transport: TransportKey,
+    gateway_transport: TransportIdentity,
 ) -> Result<GrantRecord> {
     let record = invitation.record;
     let existing = enrollment_grant(&*store.lock().await, approval, &record)?;
@@ -100,7 +94,7 @@ async fn enroll_gateway_with_transport(
     let committed = existing
         .as_ref()
         .is_some_and(|grant| grant.phase == Phase::Committed);
-    if !committed && system_time_ms()? >= record.expires_at_ms {
+    if !committed && super::now_ms()? >= record.expires_at_ms {
         return Err(Error::config("tether invitation has expired"));
     }
 
@@ -131,12 +125,12 @@ async fn enroll_gateway_with_transport(
                     address,
                     &trust,
                     &gateway_transport,
-                    Phase::Claimed,
+                    ChannelPurpose::Resume,
                     deadline,
                 )
                 .await
                 .map_err(candidate_error)?;
-                let request = verify_candidate(&mut channel, Phase::Claimed, deadline)
+                let request = read_reply(&mut channel, deadline)
                     .await
                     .map_err(enrollment_error)?;
                 Ok::<_, Error>((channel, request))
@@ -161,7 +155,7 @@ async fn enroll_gateway_with_transport(
                     address,
                     &trust,
                     &gateway_transport,
-                    Phase::Inviting,
+                    ChannelPurpose::Claim,
                     deadline,
                 )
                 .await
@@ -170,7 +164,7 @@ async fn enroll_gateway_with_transport(
                 // claim even when the acknowledgement never reaches us.
                 claim_attempted = true;
                 if write_frame(&mut channel, claim).await.is_ok() {
-                    match verify_candidate(&mut channel, Phase::Inviting, deadline).await {
+                    match read_reply(&mut channel, deadline).await {
                         Ok(reply) => {
                             validate_reply(
                                 &reply,
@@ -232,7 +226,7 @@ async fn enroll_gateway_with_transport(
             if grant.phase == Phase::Issued {
                 let grant_frame = grant_payload_frame(&grant)?;
                 write_frame(&mut channel, &grant_frame).await?;
-                let prepared = verify_candidate(&mut channel, Phase::Claimed, deadline)
+                let prepared = read_reply(&mut channel, deadline)
                     .await
                     .map_err(enrollment_error)?;
                 validate_reply(
@@ -260,7 +254,7 @@ async fn enroll_gateway_with_transport(
             // to reconcile publication on an authenticated live connection.
             let publication = async {
                 write_frame(&mut channel, &committed_frame(&committed)).await?;
-                let frame = verify_candidate(&mut channel, Phase::Committed, deadline)
+                let frame = read_reply(&mut channel, deadline)
                     .await
                     .map_err(enrollment_error)?;
                 let (ack, grant) = {
@@ -302,11 +296,11 @@ fn issue_and_stage_grant(
     invitation: &InvitationRecord,
     pairing_id: PairId,
     addresses: Routes,
-    gateway_transport: &TransportKey,
+    gateway_transport: &TransportIdentity,
     verified_key: &openshell_crypto::pki::VerifiedKey,
 ) -> Result<GrantRecord> {
-    let now_ms = system_time_ms()?;
-    let max_expiry = now_ms.saturating_add(90 * 24 * 60 * 60 * 1000);
+    let now_ms = super::now_ms()?;
+    let max_expiry = now_ms.saturating_add(openshell_crypto::pki::MAX_CLIENT_VALIDITY_MS);
     // X.509 encodes certificate validity at whole-second precision.
     let expires_at_ms = approval.expires_at_ms.min(max_expiry).div_euclid(1000) * 1000;
     if expires_at_ms <= now_ms {
@@ -341,10 +335,7 @@ fn issue_and_stage_grant(
         addresses: addresses.into_inner(),
         laptop_transport_ca: invitation.laptop_transport_ca.clone(),
         laptop_transport_leaf_digest: invitation.laptop_transport_leaf_digest,
-        gateway_transport_identity: TransportIdentity {
-            certificate_der: gateway_transport.certificate_der().to_vec(),
-            private_key_pkcs8: gateway_transport.private_key_pkcs8(),
-        },
+        gateway_transport_identity: StoredTransportIdentity::from(gateway_transport),
         subject: approval.identity.subject.clone(),
         evidence_path: approval.evidence_path.display().to_string(),
         evidence_key_digest: Some(approval.evidence_key_digest),
@@ -358,6 +349,14 @@ fn issue_and_stage_grant(
     store
         .commit(expected, &Record::Grant(grant.clone()))
         .map_err(|error| Error::config(format!("failed to stage tether grant: {error}")))?;
+    crate::auth::audit::tether_event(
+        grant.pairing_id,
+        crate::auth::audit::TetherEvent::CredentialIssued {
+            grant: &grant,
+            effective_scope: approval.effective_scope.label(),
+            evidence_certificate_sha256: &approval.certificate_fingerprint,
+        },
+    );
     Ok(grant)
 }
 
@@ -382,16 +381,13 @@ fn commit_grant(store: &mut Store, mut grant: GrantRecord) -> Result<GrantRecord
 fn claim_frame(
     invitation: &InvitationRecord,
     secret: &[u8; 32],
-    gateway_transport: &TransportKey,
+    gateway_transport: &TransportIdentity,
     pairing_id: PairId,
 ) -> Frame {
     let payload = serde_json::to_vec(&ClaimPayload {
         secret: BASE64.encode(secret),
         gateway_transport_ca: BASE64.encode(gateway_transport.ca_der()),
         gateway_transport_leaf_digest: BASE64.encode(gateway_transport.leaf_digest()),
-        public_client_issuer: BASE64.encode([]),
-        profile_name: "pending".into(),
-        client_key_reference: "pending".into(),
     })
     .unwrap_or_default();
     Frame {
@@ -466,41 +462,17 @@ async fn write_frame(
     channel: &mut openshell_tether::transport::Channel,
     frame: &Frame,
 ) -> Result<()> {
-    let bytes = openshell_tether::wire::encode(frame)
-        .map_err(|error| Error::config(format!("failed to encode tether frame: {error}")))?;
-    channel
-        .write_all(&bytes)
+    openshell_tether::wire::write_frame(channel, frame)
         .await
-        .map_err(|error| Error::config(format!("failed to send tether frame: {error}")))?;
-    channel
-        .flush()
-        .await
-        .map_err(|error| Error::config(format!("failed to flush tether frame: {error}")))?;
-    Ok(())
+        .map_err(|error| Error::config(format!("failed to send tether frame: {error}")))
 }
 
 #[cfg(test)]
 async fn read_frame(channel: &mut openshell_tether::transport::Channel) -> Result<Frame> {
-    use tokio::io::AsyncReadExt;
-
-    let mut length = [0; 4];
-    channel
-        .read_exact(&mut length)
+    openshell_tether::wire::read_frame(channel)
         .await
-        .map_err(|error| Error::config(format!("failed to read tether frame: {error}")))?;
-    let record_len = u32::from_be_bytes(length) as usize;
-    if record_len == 0 || record_len > openshell_tether::wire::MAX_RECORD_BYTES {
-        return Err(Error::config("tether frame length is invalid"));
-    }
-    let mut record = vec![0; record_len];
-    channel
-        .read_exact(&mut record)
-        .await
-        .map_err(|error| Error::config(format!("failed to read tether frame: {error}")))?;
-    let mut bytes = length.to_vec();
-    bytes.extend_from_slice(&record);
-    openshell_tether::wire::decode(&bytes)
-        .map_err(|error| Error::config(format!("failed to decode tether frame: {error}")))
+        .map_err(|error| Error::config(format!("failed to read tether frame: {error}")))?
+        .ok_or_else(|| Error::config("tether peer closed the channel"))
 }
 
 fn candidate_error(error: openshell_tether::transport::TransportError) -> Error {
@@ -567,7 +539,7 @@ pub fn confirm_publication(store: &mut Store, published: &Frame) -> Result<[u8; 
     };
     crate::auth::audit::tether_event(
         activated.pairing_id,
-        crate::auth::audit::TetherEvent::Enrolled,
+        crate::auth::audit::TetherEvent::Enrolled(&activated),
     );
     Ok(activated.commit_receipt)
 }
@@ -578,16 +550,6 @@ pub(super) fn publication_ack(grant: &GrantRecord, receipt: [u8; 32]) -> Frame {
         receipt: Some(receipt),
         ..committed_frame(grant)
     }
-}
-
-fn system_time_ms() -> Result<i64> {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Error::config("system time precedes the Unix epoch"))?
-            .as_millis(),
-    )
-    .map_err(|_| Error::config("system time is out of range"))
 }
 
 fn store_error(error: openshell_tether::store::StoreError) -> Error {
@@ -630,16 +592,16 @@ mod tests {
         GatewayInvitation,
         Approval,
         Vec<u8>,
-        TransportKey,
-        TransportKey,
+        TransportIdentity,
+        TransportIdentity,
     ) {
         let user_key = openshell_crypto::pki::generate_keypair().unwrap();
         let signing_request = openshell_crypto::pki::create_request(&user_key).unwrap();
         let user_key_digest = openshell_crypto::sha256(&user_key.public_key_der()).unwrap();
         let secret = [2; 32];
-        let laptop = TransportKey::generate(Side::Laptop).unwrap();
-        let gateway = TransportKey::generate(Side::Gateway).unwrap();
-        let now_ms = system_time_ms().unwrap();
+        let laptop = TransportIdentity::generate(Side::Laptop).unwrap();
+        let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
+        let now_ms = super::super::now_ms().unwrap();
         let invitation = GatewayInvitation {
             record: InvitationRecord {
                 invitation_id: [1; 32],
@@ -680,11 +642,17 @@ mod tests {
         None,
         ClaimReply,
         Grant,
+        /// Acknowledge the claim with a key other than the gateway's.
+        ClaimReceipt,
+        /// Request a certificate for a key other than the invited one.
+        ForeignKey,
+        /// Prepare with a receipt other than the issued grant's.
+        PreparedReceipt,
     }
 
     async fn spawn_laptop(
-        laptop: TransportKey,
-        gateway: TransportKey,
+        laptop: TransportIdentity,
+        gateway: TransportIdentity,
         signing_request: Vec<u8>,
         secret: [u8; 32],
         invitation_id: [u8; 32],
@@ -699,8 +667,7 @@ mod tests {
                 pair_id
             } else {
                 let (socket, _) = listener.accept().await.unwrap();
-                let ignored_trust = PeerTrust::new(vec![1], [1; 32], None);
-                let mut claim = accept(socket, &ignored_trust, &laptop, Phase::Inviting, deadline)
+                let mut claim = accept(socket, None, &laptop, ChannelPurpose::Claim, deadline)
                     .await
                     .unwrap();
                 let claim_request = read_frame(&mut claim).await.unwrap();
@@ -711,26 +678,46 @@ mod tests {
                     secret.to_vec()
                 );
                 let pair_id = claim_request.pair_id.unwrap();
+                let acknowledged = if matches!(interruption, Interruption::ClaimReceipt) {
+                    [9; 32]
+                } else {
+                    gateway.leaf_digest()
+                };
                 let acknowledgement = frame(
                     Operation::ClaimAccepted,
                     Some(pair_id),
                     Some(invitation_id),
-                    Some(gateway.leaf_digest()),
+                    Some(acknowledged),
                     None,
                 );
                 if !matches!(interruption, Interruption::ClaimReply) {
                     write_frame(&mut claim, &acknowledgement).await.unwrap();
                 }
                 drop(claim);
+                if matches!(interruption, Interruption::ClaimReceipt) {
+                    return ([0; 32], [0; 32]);
+                }
 
                 pair_id
             };
             let (socket, _) = listener.accept().await.unwrap();
             let gateway_trust =
                 PeerTrust::new(gateway.ca_der().to_vec(), gateway.leaf_digest(), None);
-            let mut resume = accept(socket, &gateway_trust, &laptop, Phase::Claimed, deadline)
-                .await
-                .unwrap();
+            let mut resume = accept(
+                socket,
+                Some(&gateway_trust),
+                &laptop,
+                ChannelPurpose::Resume,
+                deadline,
+            )
+            .await
+            .unwrap();
+            let signing_request = if matches!(interruption, Interruption::ForeignKey) {
+                let foreign = openshell_crypto::pki::generate_keypair().unwrap();
+                openshell_crypto::pki::create_request(&foreign).unwrap()
+            } else {
+                signing_request
+            };
             let request = frame(
                 Operation::CertificateRequest,
                 Some(pair_id),
@@ -739,6 +726,9 @@ mod tests {
                 Some(signing_request),
             );
             write_frame(&mut resume, &request).await.unwrap();
+            if matches!(interruption, Interruption::ForeignKey) {
+                return ([0; 32], [0; 32]);
+            }
             let grant = read_frame(&mut resume).await.unwrap();
             if grant.operation == Operation::Committed {
                 return (grant.receipt.unwrap(), [0; 32]);
@@ -753,14 +743,22 @@ mod tests {
                 return (receipt, leaf_digest);
             }
 
+            let prepared_receipt = if matches!(interruption, Interruption::PreparedReceipt) {
+                [9; 32]
+            } else {
+                receipt
+            };
             let prepared = frame(
                 Operation::Prepared,
                 Some(pair_id),
                 Some(invitation_id),
-                Some(receipt),
+                Some(prepared_receipt),
                 None,
             );
             write_frame(&mut resume, &prepared).await.unwrap();
+            if matches!(interruption, Interruption::PreparedReceipt) {
+                return (receipt, leaf_digest);
+            }
             let committed = read_frame(&mut resume).await.unwrap();
             assert_eq!(committed.operation, Operation::Committed);
             assert_eq!(committed.receipt, Some(receipt));
@@ -921,5 +919,103 @@ mod tests {
         let mut mismatched = published;
         mismatched.receipt = Some([7; 32]);
         assert!(confirm_publication(&mut *store.lock().await, &mismatched).is_err());
+    }
+
+    #[tokio::test]
+    async fn tether_enrollment_rejects_misbehaving_laptop() {
+        for (interruption, expected, staged) in [
+            (
+                Interruption::ClaimReceipt,
+                "did not acknowledge the gateway key",
+                None,
+            ),
+            (
+                Interruption::ForeignKey,
+                "does not match the invited user key",
+                None,
+            ),
+            (
+                Interruption::PreparedReceipt,
+                "preparation receipt does not match the issued grant",
+                Some(Phase::Issued),
+            ),
+        ] {
+            let directory = owner_tempdir();
+            let store = Mutex::new(Store::open(directory.path()).unwrap());
+            let (invitation, approved, signing_request, laptop, gateway) = test_material();
+            let (address, laptop_task) = spawn_laptop(
+                laptop,
+                gateway.clone(),
+                signing_request,
+                invitation.secret,
+                invitation.record.invitation_id,
+                interruption,
+                None,
+            )
+            .await;
+            let routes = Routes::parse(&[address]).unwrap();
+            let Err(error) =
+                enroll_gateway_with_transport(&store, &approved, invitation, routes, gateway).await
+            else {
+                panic!("enrollment accepted a laptop that failed: {expected}");
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            laptop_task.await.unwrap();
+            // Nothing the laptop could not prove is committed.
+            let saved = store.lock().await.read().unwrap();
+            match saved {
+                None => assert_eq!(staged, None),
+                Some(Record::Grant(grant)) => assert_eq!(Some(grant.phase), staged),
+                Some(_) => panic!("unexpected tether state after {expected}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tether_reapproval_replaces_undelivered_withdrawal() {
+        let directory = owner_tempdir();
+        let store = Mutex::new(Store::open(directory.path()).unwrap());
+        let (invitation, approved, signing_request, laptop, gateway) = test_material();
+
+        // The gateway withdrew a pairing whose laptop no longer answers, so
+        // the withdrawal still waits for delivery.
+        let unreachable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut previous = super::super::ingress::tests::grant([6; 32], "alice", 4_000_000_000_000);
+        previous.generation = 1;
+        previous.phase = Phase::Committed;
+        previous.addresses = vec![unreachable.local_addr().unwrap().to_string()];
+        drop(unreachable);
+        {
+            let mut store = store.lock().await;
+            store
+                .commit(None, &Record::Grant(previous.clone()))
+                .unwrap();
+            let revoked =
+                openshell_tether::revocation::withdraw(&mut store, previous.pairing_id, 1).unwrap();
+            assert!(revoked.delivery_expires_at_ms().is_some());
+        }
+
+        let (address, laptop_task) = spawn_laptop(
+            laptop,
+            gateway.clone(),
+            signing_request,
+            invitation.secret,
+            invitation.record.invitation_id,
+            Interruption::None,
+            None,
+        )
+        .await;
+        let routes = Routes::parse(&[address]).unwrap();
+        let grant = enroll_gateway_with_transport(&store, &approved, invitation, routes, gateway)
+            .await
+            .unwrap();
+        let (receipt, _) = laptop_task.await.unwrap();
+        assert_eq!(grant.phase, Phase::Committed);
+        assert_eq!(grant.commit_receipt, receipt);
+        assert_ne!(grant.pairing_id, previous.pairing_id);
+        assert!(matches!(
+            store.lock().await.read().unwrap(),
+            Some(Record::Grant(saved)) if saved.pairing_id == grant.pairing_id
+        ));
     }
 }

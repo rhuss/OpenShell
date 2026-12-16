@@ -34,6 +34,8 @@ On Linux or macOS, run `openshell tether invite` on the laptop, then run
 `openshell tether approve` on the gateway host as the gateway service owner.
 Approval requires an existing mTLS user certificate and displays the selected
 user, effective scope, laptop fingerprint, and routes for confirmation.
+`tether invite` prints the laptop's SHA-256 fingerprint. Confirm the approval
+only if `tether approve` displays the same fingerprint the laptop user reads out.
 Enrollment creates a named laptop profile and starts the foreground listener.
 If enrollment stops before publication, run
 `openshell tether invite --resume --state-dir DIR` as the original laptop user
@@ -60,14 +62,31 @@ points to the client's credentials or the gateway's current trust.
 
 Run `openshell tether revoke --state-dir DIR` as the service owner on either
 host to withdraw the pairing, even if the laptop profile has been removed.
-Gateway-side revocation immediately withdraws the dedicated credential. A
-laptop-side withdrawal closes local access immediately and reports pending
-confirmation until the gateway reconnects. Run the same command again to
-check completion. Other credentials for the approved user remain valid.
+Gateway-side revocation immediately withdraws the dedicated credential. The
+gateway keeps dialing the laptop with backoff to deliver the withdrawal and
+reports it as pending until the laptop confirms or the withdrawn credential
+expires. A laptop-side withdrawal closes local access immediately and reports
+pending confirmation until the gateway reconnects to
+`openshell tether listen --state-dir DIR` or the withdrawn credential expires.
+Run the same command again to check completion. After the expiry,
+`openshell tether invite` can enroll the laptop again. Other credentials for
+the approved user remain valid.
+
+Before the gateway commits an enrollment, revoking it discards it on the
+laptop, and a new `openshell tether invite` replaces it once its invitation
+has expired. After the gateway commits, finish the enrollment with
+`openshell tether invite --resume --state-dir DIR`, then revoke it if needed.
+On the gateway, approving a new invitation replaces a withdrawn pairing, even
+when the laptop never confirmed the withdrawal.
 
 The gateway revalidates the approved user certificate against its current
-client trust. Renewing the certificate with the same subject and public key
-preserves the pairing. A new user key requires a new approval.
+client trust. The pairing ends when the certificate approved for it expires,
+or 90 days after approval if that is sooner. Renewing the certificate with the
+same subject and public key keeps the pairing working until then. To continue
+past that point, run `openshell tether revoke --state-dir DIR` on both hosts
+and enroll the laptop again with the renewed certificate. Neither host waits
+for the other to confirm the withdrawal of an expired pairing. A new user key
+requires a new approval.
 
 On-disk SQLite databases run in WAL mode with `synchronous=FULL`: the gateway keeps `openshell.db-wal` and `openshell.db-shm` next to the database file, the file must live on a local filesystem, and a backup must use `sqlite3 openshell.db ".backup <copy>"` rather than copying `openshell.db` on its own. Every acknowledged write, including SSH session revocations, survives a power loss. The one exception is SSH session issuance, which skips the per-commit sync; a power loss can drop a just-issued session token, and the client must request a new one.
 

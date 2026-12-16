@@ -14,6 +14,15 @@ bounded HTTP/2 streams. Public gateway RPCs stay on the existing gRPC API.
 - An authenticated control exchange reconciles publication or withdrawal before
   the transport accepts client streams. Withdrawal is durable. A disconnected
   client stream ends with its connection and is never replayed.
+- Transport leaves are pinned by digest and stay valid for the longest
+  dedicated credential lifetime plus one day, so a pairing never renews them.
+- A withdrawal keeps the transport needed to inform the peer until the peer
+  confirms. The record exposes the withdrawn credential's expiry, after which
+  the owner may drop that obligation, and a new gateway approval replaces it.
+  The laptop drops it at that expiry, since the gateway never dials an expired
+  pairing. A grant or laptop enrollment that the gateway never committed, and
+  a laptop pairing or enrollment whose credential already expired, is
+  withdrawn without delivery.
 
 Gateway and laptop control state belongs to the corresponding service owner.
 See [gateway configuration](../../docs/how-it-works/gateways/configuration.mdx#gateway-tether-state)

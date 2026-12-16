@@ -5,6 +5,7 @@
 #[cfg(unix)]
 pub mod control;
 pub mod diagnostics;
+mod encoding;
 #[cfg(unix)]
 pub mod enrollment;
 pub mod retry;

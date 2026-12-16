@@ -4,14 +4,16 @@ use super::*;
 use crate::grpc::test_support::test_server_state;
 use openshell_core::proto::{HealthRequest, open_shell_client::OpenShellClient};
 use openshell_tether::control::request;
-use openshell_tether::enrollment::{GrantPayload, claim, invite, verify_candidate};
+use openshell_tether::enrollment::{GrantPayload, LocalEnrollment, claim, invite, read_reply};
+use openshell_tether::retry::{HEALTHY_SESSION, MAX_SHORT_SESSION_DELAY, SHORT_SESSION_DELAY};
 use openshell_tether::session::SessionError;
-use openshell_tether::state::TransportIdentity;
+use openshell_tether::state::StoredTransportIdentity;
 use openshell_tether::transport::{Channel, accept};
 use openshell_tether::wire::PairId;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
 fn owner_tempdir() -> tempfile::TempDir {
@@ -41,25 +43,18 @@ fn frame(operation: Operation) -> Frame {
     }
 }
 
-fn stored_identity(identity: &LiveTransportIdentity) -> TransportIdentity {
-    TransportIdentity {
-        certificate_der: identity.certificate_der().to_vec(),
-        private_key_pkcs8: identity.private_key_pkcs8(),
-    }
-}
-
 struct Laptop {
     listener: TcpListener,
-    identity: LiveTransportIdentity,
-    gateway: LiveTransportIdentity,
+    identity: TransportIdentity,
+    gateway: TransportIdentity,
     grant: GrantRecord,
 }
 
 impl Laptop {
     async fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let identity = LiveTransportIdentity::generate(Side::Laptop).unwrap();
-        let gateway = LiveTransportIdentity::generate(Side::Gateway).unwrap();
+        let identity = TransportIdentity::generate(Side::Laptop).unwrap();
+        let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
         let grant = GrantRecord {
             pairing_id: PairId([1; 16]),
             enrollment_id: [2; 32],
@@ -68,7 +63,7 @@ impl Laptop {
             addresses: vec![listener.local_addr().unwrap().to_string()],
             laptop_transport_ca: identity.ca_der().to_vec(),
             laptop_transport_leaf_digest: identity.leaf_digest(),
-            gateway_transport_identity: stored_identity(&gateway),
+            gateway_transport_identity: StoredTransportIdentity::from(&gateway),
             subject: "alice".into(),
             evidence_path: "/certs/alice.crt".into(),
             evidence_key_digest: None,
@@ -99,10 +94,10 @@ impl Laptop {
         let trust = PeerTrust::new(self.gateway.ca_der(), self.gateway.leaf_digest(), None);
         let channel = accept(
             socket,
-            &trust,
+            Some(&trust),
             &self.identity,
-            Phase::Active,
-            candidate_deadline(tokio::time::Instant::now()),
+            ChannelPurpose::Active,
+            candidate_deadline(Instant::now()),
         )
         .await
         .unwrap();
@@ -153,20 +148,54 @@ async fn reject_early_client(peer: &Session, grant: &GrantRecord) {
     );
 }
 
+/// A running gateway worker over the tether state in `path`.
+struct Worker {
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl Worker {
+    async fn start(path: &Path) -> Self {
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state).unwrap().config.tether_state_dir = Some(path.to_path_buf());
+        let (shutdown, rx) = watch::channel(false);
+        let task = tokio::spawn(run_gateway(state, Store::open(path).unwrap(), rx));
+        wait_for_owner(path).await;
+        Self { shutdown, task }
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(true).unwrap();
+        bounded(self.task).await.unwrap().unwrap();
+    }
+}
+
+/// Wait until the worker owns the control socket, so requests reach it
+/// instead of the stopped-owner fallback.
+async fn wait_for_owner(path: &Path) {
+    bounded(async {
+        while !path.join("control.sock").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+fn commit_grant(path: &Path, grant: &GrantRecord) {
+    Store::open(path)
+        .unwrap()
+        .commit(None, &Record::Grant(grant.clone()))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn tether_pending_control() {
     let laptop = Laptop::new().await;
     let directory = owner_tempdir();
-    let mut store = Store::open(directory.path()).unwrap();
-    store
-        .commit(None, &Record::Grant(laptop.grant.clone()))
-        .unwrap();
-    let mut state = test_server_state().await;
-    Arc::get_mut(&mut state).unwrap().config.tether_state_dir =
-        Some(directory.path().to_path_buf());
-    let (shutdown, shutdown_rx) = watch::channel(false);
-    let worker = tokio::spawn(run_gateway(state, store, shutdown_rx));
+    commit_grant(directory.path(), &laptop.grant);
 
+    // Each invalid publication is checked on a fresh worker, so the test does
+    // not wait out the failure backoff between cases.
     let published = laptop.published();
     for invalid in [
         Frame {
@@ -182,7 +211,8 @@ async fn tether_pending_control() {
             ..published.clone()
         },
     ] {
-        let peer = laptop.session_within(Duration::from_secs(30)).await;
+        let worker = Worker::start(directory.path()).await;
+        let peer = laptop.session().await;
         reject_early_client(&peer, &laptop.grant).await;
         assert!(bounded(peer.control(invalid)).await.is_err());
         if let Ok(mut client) = bounded(peer.client()).await {
@@ -192,12 +222,19 @@ async fn tether_pending_control() {
         assert_eq!(inspection.generation, Some(laptop.grant.generation));
         assert_ne!(inspection.status.unwrap().state, Phase::Connected);
         peer.shutdown().await;
+        worker.stop().await;
     }
 
     // A reconnect carrying the correct receipt activates once. Losing that
-    // session still allows the same committed receipt on the next connection.
+    // session still allows the same committed receipt on the next connection,
+    // after the short wait for a session that ended before it proved healthy.
+    let worker = Worker::start(directory.path()).await;
+    let mut ended = None;
     for _ in 0..2 {
-        let peer = laptop.session_within(Duration::from_secs(30)).await;
+        let peer = laptop.session().await;
+        if let Some(ended) = ended {
+            assert!(Instant::now() - ended >= SHORT_SESSION_DELAY / 2);
+        }
         let reply = bounded(peer.control(published.clone())).await.unwrap();
         assert_eq!(reply.operation, Operation::PublicationAcknowledged);
         assert_eq!(reply.receipt, published.receipt);
@@ -206,10 +243,13 @@ async fn tether_pending_control() {
         assert_eq!(duplicate.receipt, reply.receipt);
         assert_eq!(duplicate.generation, reply.generation);
         peer.shutdown().await;
+        ended = Some(Instant::now());
     }
+    worker.stop().await;
 
     // A pending withdrawal is delivered as the first exchange. Even the
     // previously accepted receipt must fail to open clients after it.
+    let worker = Worker::start(directory.path()).await;
     let peer = laptop.session().await;
     let revoked = Frame {
         pair_id: Some(laptop.grant.pairing_id),
@@ -225,18 +265,9 @@ async fn tether_pending_control() {
     let pending = status(directory.path()).await;
     assert_eq!(pending.status.unwrap().state, Phase::RevocationPending);
     assert_eq!(pending.generation, Some(laptop.grant.generation + 2));
-    shutdown.send(true).unwrap();
-    bounded(worker).await.unwrap().unwrap();
+    worker.stop().await;
 
-    let mut state = test_server_state().await;
-    Arc::get_mut(&mut state).unwrap().config.tether_state_dir =
-        Some(directory.path().to_path_buf());
-    let (shutdown, rx) = watch::channel(false);
-    let worker = tokio::spawn(run_gateway(
-        state,
-        Store::open(directory.path()).unwrap(),
-        rx,
-    ));
+    let worker = Worker::start(directory.path()).await;
     let peer = laptop.session().await;
     // A mistakenly replayed publication can only receive the withdrawal.
     let notice = bounded(peer.control(published)).await.unwrap();
@@ -254,9 +285,7 @@ async fn tether_pending_control() {
         status(directory.path()).await.status.unwrap().state,
         Phase::Revoked
     );
-
-    shutdown.send(true).unwrap();
-    bounded(worker).await.unwrap().unwrap();
+    worker.stop().await;
 }
 
 #[tokio::test]
@@ -350,7 +379,7 @@ async fn tether_route_change() {
     // Keep the first route unavailable for 15 minutes on the retry clock.
     // Continue checking the ordinary gateway endpoint throughout the outage.
     tokio::time::pause();
-    let outage = tokio::time::Instant::now();
+    let outage = Instant::now();
     let keep_clock_manual = tokio::spawn(async {
         loop {
             tokio::task::yield_now().await;
@@ -384,10 +413,10 @@ async fn tether_route_change() {
         assert!(
             accept(
                 socket,
-                &trust,
+                Some(&trust),
                 &wrong.identity,
-                Phase::Active,
-                candidate_deadline(tokio::time::Instant::now()),
+                ChannelPurpose::Active,
+                candidate_deadline(Instant::now()),
             )
             .await
             .is_err()
@@ -490,35 +519,97 @@ async fn send_setup(channel: &mut Channel, record: &Frame) {
     channel.flush().await.unwrap();
 }
 
+/// A gateway with ordinary mTLS users and tether state, ready to approve.
+struct ApprovalGateway {
+    directory: tempfile::TempDir,
+    _pki: tempfile::TempDir,
+    state: Arc<ServerState>,
+    worker: Worker,
+    user_cert: PathBuf,
+    server_ca: PathBuf,
+}
+
+impl ApprovalGateway {
+    async fn start() -> Self {
+        let directory = owner_tempdir();
+        let (pki, mut config, user_cert, server_ca, _) = identity::tests::fixture();
+        config.tether_state_dir = Some(directory.path().to_path_buf());
+        let tls = config.tls.as_ref().unwrap();
+        let acceptor = crate::TlsAcceptor::from_files(
+            &tls.cert_path,
+            &tls.key_path,
+            tls.client_ca_path.as_deref(),
+            tls.require_client_auth,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state).unwrap().config = config;
+        state.tls_acceptor.store(Some(Arc::new(acceptor)));
+        let (shutdown, rx) = watch::channel(false);
+        let task = tokio::spawn(run_gateway(
+            state.clone(),
+            Store::open(directory.path()).unwrap(),
+            rx,
+        ));
+        wait_for_owner(directory.path()).await;
+        Self {
+            directory,
+            _pki: pki,
+            state,
+            worker: Worker { shutdown, task },
+            user_cert,
+            server_ca,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn approval(&self, invitation: &Path, addresses: Vec<String>) -> Frame {
+        Frame {
+            data: Some(
+                serde_json::to_vec(&ApproveRequest {
+                    invitation: invitation.to_path_buf(),
+                    user_cert: self.user_cert.clone(),
+                    server_ca: self.server_ca.clone(),
+                    addresses,
+                })
+                .unwrap(),
+            ),
+            ..frame(Operation::Approve)
+        }
+    }
+
+    /// The receipt that confirms the preview of `approval`.
+    async fn preview_receipt(&self, approval: &Frame) -> Option<[u8; 32]> {
+        let preview = Frame {
+            operation: Operation::ApprovalPreview,
+            ..approval.clone()
+        };
+        let preview = bounded(request(self.path(), preview)).await.unwrap();
+        assert_eq!(
+            preview.operation,
+            Operation::ApprovalPreview,
+            "{:?}",
+            preview.message
+        );
+        preview.receipt
+    }
+}
+
 #[tokio::test]
 async fn tether_approval_dispatch() {
     use base64::Engine as _;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 
-    let gateway_dir = owner_tempdir();
     let laptop_dir = owner_tempdir();
-    let (_pki, mut config, user_cert, server_ca, _) = identity::tests::fixture();
-    config.tether_state_dir = Some(gateway_dir.path().to_path_buf());
-    let tls = config.tls.as_ref().unwrap();
-    let acceptor = crate::TlsAcceptor::from_files(
-        &tls.cert_path,
-        &tls.key_path,
-        tls.client_ca_path.as_deref(),
-        tls.require_client_auth,
-        None,
-        None,
-        Vec::new(),
-    )
-    .unwrap();
-    let mut state = test_server_state().await;
-    Arc::get_mut(&mut state).unwrap().config = config;
-    state.tls_acceptor.store(Some(Arc::new(acceptor)));
-    let (shutdown, rx) = watch::channel(false);
-    let worker = tokio::spawn(run_gateway(
-        state.clone(),
-        Store::open(gateway_dir.path()).unwrap(),
-        rx,
-    ));
+    let gateway = ApprovalGateway::start().await;
+    let gateway_dir = &gateway.directory;
+    let state = gateway.state.clone();
     assert_eq!(
         status(gateway_dir.path()).await.status.unwrap().state,
         Phase::Disabled
@@ -531,31 +622,11 @@ async fn tether_approval_dispatch() {
     let invitation_path = laptop_dir.path().join("invitation.json");
     let invitation = invite(&mut laptop_store, &invitation_path, digest).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut approval = Frame {
-        data: Some(
-            serde_json::to_vec(&ApproveRequest {
-                invitation: invitation_path,
-                user_cert,
-                server_ca,
-                addresses: vec![listener.local_addr().unwrap().to_string()],
-            })
-            .unwrap(),
-        ),
-        ..frame(Operation::Approve)
-    };
-
-    let preview = Frame {
-        operation: Operation::ApprovalPreview,
-        ..approval.clone()
-    };
-    let preview = bounded(request(gateway_dir.path(), preview)).await.unwrap();
-    assert_eq!(
-        preview.operation,
-        Operation::ApprovalPreview,
-        "{:?}",
-        preview.message
+    let mut approval = gateway.approval(
+        &invitation_path,
+        vec![listener.local_addr().unwrap().to_string()],
     );
-    approval.receipt = preview.receipt;
+    approval.receipt = gateway.preview_receipt(&approval).await;
 
     let laptop = async {
         let (socket, _) = listener.accept().await.unwrap();
@@ -563,24 +634,30 @@ async fn tether_approval_dispatch() {
             status(gateway_dir.path()).await.status.unwrap().state,
             Phase::Disabled,
         );
-        let deadline = candidate_deadline(tokio::time::Instant::now());
-        let ignored_trust = PeerTrust::new(vec![1], [1; 32], None);
+        let deadline = candidate_deadline(Instant::now());
         let mut channel = accept(
             socket,
-            &ignored_trust,
+            None,
             &invitation.transport,
-            Phase::Inviting,
+            ChannelPurpose::Claim,
             deadline,
         )
         .await
         .unwrap();
-        let claim_frame = verify_candidate(&mut channel, Phase::Inviting, deadline)
-            .await
-            .unwrap();
+        let claim_frame = read_reply(&mut channel, deadline).await.unwrap();
         let claimed = claim(
             &mut laptop_store,
             &claim_frame,
             invitation.record.expires_at_ms - 1,
+            LocalEnrollment {
+                profile_name: "tether-demo".into(),
+                client_key_reference: laptop_dir.path().join("user-key.pem").display().to_string(),
+                listen_address: listener.local_addr().unwrap().to_string(),
+                allow_wildcard: false,
+                local_address: "127.0.0.1:17671".into(),
+                signing_request: csr.clone(),
+                laptop_transport_identity: StoredTransportIdentity::from(&invitation.transport),
+            },
         )
         .unwrap();
         send_setup(
@@ -603,9 +680,9 @@ async fn tether_approval_dispatch() {
         );
         let mut channel = accept(
             socket,
-            &trust,
+            Some(&trust),
             &invitation.transport,
-            Phase::Claimed,
+            ChannelPurpose::Resume,
             deadline,
         )
         .await
@@ -623,9 +700,7 @@ async fn tether_approval_dispatch() {
             },
         )
         .await;
-        let grant = verify_candidate(&mut channel, Phase::Claimed, deadline)
-            .await
-            .unwrap();
+        let grant = read_reply(&mut channel, deadline).await.unwrap();
         assert_eq!(grant.operation, Operation::Grant);
         let payload: GrantPayload = serde_json::from_slice(grant.data.as_deref().unwrap()).unwrap();
         assert_eq!(payload.subject, "alice");
@@ -645,9 +720,7 @@ async fn tether_approval_dispatch() {
             },
         )
         .await;
-        let committed = verify_candidate(&mut channel, Phase::Claimed, deadline)
-            .await
-            .unwrap();
+        let committed = read_reply(&mut channel, deadline).await.unwrap();
         assert_eq!(committed.operation, Operation::Committed);
         assert_eq!(committed.receipt, receipt);
         let publication = Frame {
@@ -657,9 +730,7 @@ async fn tether_approval_dispatch() {
             ..enrollment
         };
         send_setup(&mut channel, &publication).await;
-        let published = verify_candidate(&mut channel, Phase::Committed, deadline)
-            .await
-            .unwrap();
+        let published = read_reply(&mut channel, deadline).await.unwrap();
         assert_eq!(published.operation, Operation::PublicationAcknowledged);
         assert_eq!(published.receipt, receipt);
         let mut roots = rustls::RootCertStore::empty();
@@ -696,10 +767,10 @@ async fn tether_approval_dispatch() {
     let (socket, _) = bounded(listener.accept()).await.unwrap();
     let channel = bounded(accept(
         socket,
-        &trust,
+        Some(&trust),
         &invitation.transport,
-        Phase::Active,
-        candidate_deadline(tokio::time::Instant::now()),
+        ChannelPurpose::Active,
+        candidate_deadline(Instant::now()),
     ))
     .await
     .unwrap();
@@ -728,6 +799,285 @@ async fn tether_approval_dispatch() {
             .await
     );
     drop(clients);
-    shutdown.send(true).unwrap();
-    bounded(worker).await.unwrap().unwrap();
+    gateway.worker.stop().await;
+}
+
+fn laptop_revoke(grant: &GrantRecord) -> Frame {
+    Frame {
+        pair_id: Some(grant.pairing_id),
+        enrollment_id: Some(grant.enrollment_id),
+        receipt: Some([42; 32]),
+        ..frame(Operation::Revoke)
+    }
+}
+
+async fn wait_for_state(path: &Path, expected: Phase) -> Frame {
+    bounded(async {
+        loop {
+            let inspection = status(path).await;
+            if inspection.status.as_ref().unwrap().state == expected {
+                return inspection;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tether_failed_peer_withdrawal_is_delivered() {
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let worker = Worker::start(directory.path()).await;
+    let revoke = laptop_revoke(&laptop.grant);
+
+    // The gateway saves the laptop's withdrawal, then loses the laptop before
+    // it proves delivery.
+    let peer = laptop.session().await;
+    let reply = bounded(peer.control(revoke.clone())).await.unwrap();
+    assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+    peer.shutdown().await;
+
+    // The worker delivers the saved withdrawal at once instead of redialing
+    // the withdrawn grant.
+    let peer = laptop.session().await;
+    let notice = bounded(peer.control(revoke)).await.unwrap();
+    assert_eq!(notice.operation, Operation::RevokeAcknowledged);
+    let confirmation = Frame {
+        operation: Operation::RevokeAcknowledged,
+        ..notice
+    };
+    let confirmed = bounded(peer.control(confirmation)).await.unwrap();
+    assert_eq!(confirmed.receipt, Some([42; 32]));
+    peer.shutdown().await;
+    wait_for_state(directory.path(), Phase::Revoked).await;
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn tether_withdrawal_delivery_stops_at_expiry() {
+    let laptop = Laptop::new().await;
+    let mut grant = laptop.grant.clone();
+    grant.expires_at_ms = now_ms().unwrap() + 2_000;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &grant);
+    let worker = Worker::start(directory.path()).await;
+
+    // The laptop accepts TCP but never completes a session.
+    let revoked = bounded(request(directory.path(), frame(Operation::Revoke)))
+        .await
+        .unwrap();
+    assert_eq!(revoked.operation, Operation::RevokeAcknowledged);
+    let pending = status(directory.path()).await.status.unwrap();
+    assert_eq!(pending.state, Phase::RevocationPending);
+    assert_eq!(pending.expires_at, Some(grant.expires_at_ms));
+
+    // Once the withdrawn credential expires, nothing remains to deliver.
+    wait_for_state(directory.path(), Phase::Revoked).await;
+    assert!(now_ms().unwrap() >= grant.expires_at_ms);
+    while tokio::time::timeout(Duration::from_millis(100), laptop.listener.accept())
+        .await
+        .is_ok()
+    {}
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), laptop.listener.accept())
+            .await
+            .is_err()
+    );
+    worker.stop().await;
+    let Some(Record::Revocation(saved)) = Store::open(directory.path()).unwrap().read().unwrap()
+    else {
+        panic!("withdrawal record missing");
+    };
+    assert!(saved.control.is_none());
+    assert_eq!(saved.receipt, revoked.receipt.unwrap());
+}
+
+#[tokio::test]
+async fn tether_expired_grant_is_not_dialed() {
+    let laptop = Laptop::new().await;
+    let mut grant = laptop.grant.clone();
+    grant.expires_at_ms = now_ms().unwrap() - 1_000;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &grant);
+    let worker = Worker::start(directory.path()).await;
+
+    let inspection = status(directory.path()).await.status.unwrap();
+    assert_eq!(inspection.state, Phase::Expired);
+    assert_eq!(inspection.last_error, Some(FailureKind::Expired));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), laptop.listener.accept())
+            .await
+            .is_err()
+    );
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn tether_session_ends_at_grant_expiry() {
+    let mut laptop = Laptop::new().await;
+    laptop.grant.expires_at_ms = now_ms().unwrap() + 2_000;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let worker = Worker::start(directory.path()).await;
+
+    let peer = laptop.session().await;
+    let reply = bounded(peer.control(laptop.published())).await.unwrap();
+    assert_eq!(reply.operation, Operation::PublicationAcknowledged);
+    bounded(peer.closed()).await;
+    assert!(now_ms().unwrap() >= laptop.grant.expires_at_ms);
+
+    let inspection = status(directory.path()).await.status.unwrap();
+    assert_eq!(inspection.state, Phase::Expired);
+    assert_eq!(inspection.last_error, Some(FailureKind::Expired));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), laptop.listener.accept())
+            .await
+            .is_err()
+    );
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn tether_approval_rejects_changed_and_concurrent_requests() {
+    let laptop_dir = owner_tempdir();
+    let gateway = ApprovalGateway::start().await;
+    let mut laptop_store = Store::open(laptop_dir.path()).unwrap();
+    let client_key = openshell_crypto::pki::generate_keypair().unwrap();
+    let digest = openshell_crypto::sha256(&client_key.public_key_der()).unwrap();
+    let invitation_path = laptop_dir.path().join("invitation.json");
+    invite(&mut laptop_store, &invitation_path, digest).unwrap();
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = stalled.local_addr().unwrap().to_string();
+
+    // A preview of one route list does not confirm another.
+    let previewed = gateway.approval(&invitation_path, vec![address.clone()]);
+    let receipt = gateway.preview_receipt(&previewed).await;
+    let mut changed = gateway.approval(&invitation_path, vec!["192.0.2.30:443".into()]);
+    changed.receipt = receipt;
+    let rejected = bounded(request(gateway.path(), changed)).await.unwrap();
+    assert_eq!(rejected.operation, Operation::Error);
+    assert!(
+        rejected
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("changed after preview"))
+    );
+    assert_eq!(
+        status(gateway.path()).await.status.unwrap().state,
+        Phase::Disabled
+    );
+
+    // A second approval is refused while the first one dials the laptop.
+    let mut approval = previewed;
+    approval.receipt = receipt;
+    let first = {
+        let path = gateway.path().to_path_buf();
+        let approval = approval.clone();
+        tokio::spawn(async move { request(&path, approval).await })
+    };
+    let (_socket, _) = bounded(stalled.accept()).await.unwrap();
+    let second = bounded(request(gateway.path(), approval)).await.unwrap();
+    assert_eq!(second.operation, Operation::Error);
+    assert_eq!(second.failure, Some(FailureKind::ResourceExhausted));
+    assert_eq!(
+        status(gateway.path()).await.status.unwrap().state,
+        Phase::Disabled
+    );
+    gateway.worker.stop().await;
+    assert!(bounded(first).await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn tether_owner_commands_reject_stale_requests() {
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let worker = Worker::start(directory.path()).await;
+    let pair = laptop.grant.pairing_id;
+    let generation = laptop.grant.generation;
+    let update = |pair_id, generation| Frame {
+        pair_id: Some(pair_id),
+        generation: Some(generation),
+        data: Some(
+            serde_json::to_vec(&AddressUpdateRequest {
+                addresses: vec!["192.0.2.30:443".into()],
+            })
+            .unwrap(),
+        ),
+        ..frame(Operation::AddressUpdate)
+    };
+    let revoke = |pair_id, generation| Frame {
+        pair_id: Some(pair_id),
+        generation: Some(generation),
+        ..frame(Operation::Revoke)
+    };
+
+    for stale in [
+        update(pair, generation + 5),
+        update(PairId([9; 16]), generation),
+        revoke(pair, generation + 5),
+        revoke(PairId([9; 16]), generation),
+    ] {
+        let reply = bounded(request(directory.path(), stale)).await.unwrap();
+        assert_eq!(reply.operation, Operation::Error, "{reply:?}");
+        let inspection = status(directory.path()).await;
+        assert_eq!(inspection.generation, Some(generation));
+        assert_ne!(inspection.status.unwrap().state, Phase::RevocationPending);
+    }
+    // The current generation still applies.
+    let updated = bounded(request(directory.path(), update(pair, generation)))
+        .await
+        .unwrap();
+    assert_eq!(updated.generation, Some(generation + 1));
+    worker.stop().await;
+
+    // No address update applies while a withdrawal is pending.
+    let directory = owner_tempdir();
+    let pending = GrantRecord {
+        phase: Phase::RevocationPending,
+        ..laptop.grant.clone()
+    };
+    commit_grant(directory.path(), &pending);
+    let worker = Worker::start(directory.path()).await;
+    let reply = bounded(request(directory.path(), update(pair, generation)))
+        .await
+        .unwrap();
+    assert_eq!(reply.operation, Operation::Error);
+    worker.stop().await;
+    assert!(matches!(
+        Store::open(directory.path()).unwrap().read().unwrap(),
+        Some(Record::Grant(saved)) if saved.addresses == laptop.grant.addresses
+    ));
+}
+
+#[tokio::test]
+async fn tether_short_sessions_delay_redial() {
+    let laptop = Laptop::new().await;
+    let routes = Routes::parse(&laptop.grant.addresses).unwrap();
+    let mut dialer = Dialer::new(laptop.grant, routes);
+    assert_eq!(dialer.next().1, Duration::ZERO);
+
+    // Consecutive short sessions wait longer each time, never past the cap
+    // and never on the connection backoff schedule.
+    let mut previous_cap = Duration::ZERO;
+    for round in 0..8 {
+        dialer.session_ended(Duration::from_secs(1));
+        let (_, delay, route) = dialer.next();
+        let nominal = (SHORT_SESSION_DELAY * 2_u32.pow(round)).min(MAX_SHORT_SESSION_DELAY);
+        assert!(delay >= nominal / 2 && delay <= nominal, "{delay:?}");
+        assert!(nominal >= previous_cap);
+        previous_cap = nominal;
+        assert_eq!(route.last_error, Some(FailureKind::Interrupted));
+        assert!(route.next_attempt_at.is_some());
+    }
+    // An interrupted wait does not apply the delay twice.
+    assert_eq!(dialer.next().1, Duration::ZERO);
+
+    // A healthy session redials at once and restarts the schedule.
+    dialer.session_ended(HEALTHY_SESSION);
+    assert_eq!(dialer.next().1, Duration::ZERO);
+    dialer.session_ended(Duration::ZERO);
+    assert!(dialer.next().1 <= SHORT_SESSION_DELAY);
 }
