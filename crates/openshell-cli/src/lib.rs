@@ -16,6 +16,8 @@ pub mod auth;
 pub mod callback;
 pub mod color;
 pub(crate) mod commands;
+#[cfg(unix)]
+pub use commands::tether::{TetherCommand, run_tether};
 pub mod completers;
 pub mod oidc_auth;
 pub mod output;

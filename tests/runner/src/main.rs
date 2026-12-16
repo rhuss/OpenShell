@@ -157,6 +157,9 @@ struct MatrixArgs {
     /// compute driver, which needs its binary in the integration inputs.
     #[arg(long)]
     kubernetes_driver: bool,
+    /// Include rows whose installer needs a Desktop compute driver binary.
+    #[arg(long)]
+    desktop_driver: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -203,6 +206,7 @@ fn print_matrix(args: &MatrixArgs) -> Result<ExitCode> {
     let select = matrix::Select {
         family: args.family.as_deref(),
         kubernetes_driver: args.kubernetes_driver,
+        desktop_driver: args.desktop_driver,
     };
     let jobs = matrix.jobs(&select)?;
     println!("{}", serde_json::json!({ "include": jobs }));
