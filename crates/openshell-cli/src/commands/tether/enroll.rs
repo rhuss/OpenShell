@@ -218,7 +218,7 @@ async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<List
     }
     if enrollment.committed() && now >= enrollment.credential_expires_at_ms {
         return Err(miette!(
-            "the tether credential expired before publication; revoke this enrollment with openshell tether revoke --state-dir DIR and start a fresh one"
+            "the tether credential expired before publication; start a fresh enrollment with openshell tether invite"
         ));
     }
 
@@ -1273,6 +1273,38 @@ mod tests {
                     panic!("expired pre-commit enrollment unexpectedly resumed")
                 };
                 assert!(error.to_string().contains("expired"));
+                // A committed enrollment whose credential expired is refused
+                // at once; the gateway never dials an expired grant.
+                let credential_expired = owner_tempdir();
+                let mut expired_store = Store::open(credential_expired.path()).unwrap();
+                let Record::Enrollment(mut expired_record) = gap_record.clone() else {
+                    unreachable!()
+                };
+                expired_record.credential_expires_at_ms = 1;
+                expired_store.commit(None, &seed_invitation).unwrap();
+                expired_store
+                    .commit(Some(1), &Record::Enrollment(expired_record))
+                    .unwrap();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    enroll_laptop(
+                        &mut expired_store,
+                        InviteMode::Resume {
+                            state_dir: credential_expired.path().to_path_buf(),
+                        },
+                    ),
+                )
+                .await
+                .expect("expired committed enrollment waited for the gateway");
+                let Err(error) = result else {
+                    panic!("expired committed enrollment unexpectedly resumed")
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("credential expired before publication"),
+                    "{error}"
+                );
             },
         ))
         .await;
