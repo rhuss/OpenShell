@@ -322,8 +322,21 @@ installs the driver for the environment's engine from
 `artifacts/drivers/<target>/openshell-driver-docker` or
 `openshell-driver-podman` (for example `x86_64-unknown-linux-gnu`) and fails if
 it is missing, so to run a suite in a Docker or Podman environment, put a
-driver built in `ai-openshell/desktop` there first. Core's own CI rows use only
-the k3s environments.
+driver built in `ai-openshell/desktop` there first. Core's CI runs only the
+k3s environments. The runner's `matrix` command lists rows whose installer
+sets `desktop_driver: true` only when it gets `--desktop-driver`, and no
+workflow passes that flag, so those rows run only by hand.
+
+The `features/gateway-tether` row is such a manual-only row. It uses the
+Docker driver and the `ubuntu-docker-rootful-gateway-tether` environment. To
+run it, stage the Docker driver and the other `binaries` installer inputs in
+`artifacts/`, then run:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite features/gateway-tether --environment ubuntu-docker-rootful-gateway-tether \
+  --installer binaries
+```
 
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
