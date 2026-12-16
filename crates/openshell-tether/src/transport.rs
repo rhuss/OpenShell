@@ -20,10 +20,19 @@ use tokio_rustls::{
     server::TlsStream as ServerTlsStream,
 };
 
-use crate::wire::Phase;
-
 pub const CANDIDATE_BUDGET: Duration = Duration::from_secs(10);
 const LAPTOP_SERVER_NAME: &str = "laptop.tether.invalid";
+
+/// Validity of a generated transport leaf.
+///
+/// Leaves are generated before the grant expiry is known (the laptop leaf
+/// with its invitation) and are never renewed, so they cover the longest
+/// dedicated credential lifetime plus a margin for the invitation lifetime
+/// and clock skew. Both peers pin the exact leaf digest, so the long validity
+/// does not widen trust.
+const TRANSPORT_VALIDITY: time::Duration =
+    time::Duration::milliseconds(openshell_crypto::pki::MAX_CLIENT_VALIDITY_MS)
+        .saturating_add(time::Duration::days(1));
 
 type Result<T, E = TransportError> = std::result::Result<T, E>;
 
@@ -108,12 +117,7 @@ pub struct TransportIdentity {
 
 impl TransportIdentity {
     pub fn generate(side: crate::wire::Side) -> Result<Self> {
-        let now = OffsetDateTime::now_utc();
-        generate_with_validity(
-            side,
-            now - time::Duration::minutes(5),
-            now + time::Duration::days(1),
-        )
+        generate_at(side, OffsetDateTime::now_utc())
     }
 
     /// Rebuild a persisted transport leaf without its private CA material.
@@ -170,12 +174,36 @@ impl PeerTrust {
     }
 }
 
+/// What a transport channel carries. Each purpose has its own ALPN protocol.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelPurpose {
+    /// One-use invitation claim. The laptop cannot authenticate the gateway
+    /// yet, so the accepting side requests no client certificate.
+    Claim,
+    /// Mutually authenticated enrollment exchanges after the claim.
+    Resume,
+    /// Mutually authenticated tether sessions for a published pairing.
+    Active,
+}
+
+impl ChannelPurpose {
+    fn alpn(self) -> &'static [u8] {
+        match self {
+            Self::Claim => b"openshell-tether-claim/1",
+            Self::Resume => b"openshell-tether-resume/1",
+            Self::Active => b"openshell-tether/1",
+        }
+    }
+}
+
 pub struct Channel {
     stream: TlsStream,
     peer_leaf_digest: Option<[u8; 32]>,
 }
 
 impl Channel {
+    /// Pinned digest of the peer's transport leaf. `None` only on the
+    /// accepting side of a claim, where the peer presents no certificate.
     #[must_use]
     pub fn peer_leaf_digest(&self) -> Option<[u8; 32]> {
         self.peer_leaf_digest
@@ -185,20 +213,6 @@ impl Channel {
 enum TlsStream {
     Client(ClientTlsStream<TcpStream>),
     Server(ServerTlsStream<TcpStream>),
-}
-
-struct VerifiedChannel {
-    stream: TlsStream,
-    peer_leaf_digest: Option<[u8; 32]>,
-}
-
-impl Channel {
-    fn new(verified: VerifiedChannel) -> Self {
-        Self {
-            stream: verified.stream,
-            peer_leaf_digest: verified.peer_leaf_digest,
-        }
-    }
 }
 
 impl AsyncRead for Channel {
@@ -246,14 +260,15 @@ pub fn candidate_deadline(start: tokio::time::Instant) -> tokio::time::Instant {
     start + CANDIDATE_BUDGET
 }
 
+/// Dial a peer and verify its pinned transport leaf for every purpose.
 pub async fn dial(
     address: &str,
     trust: &PeerTrust,
     identity: &TransportIdentity,
-    phase: Phase,
+    purpose: ChannelPurpose,
     deadline: tokio::time::Instant,
 ) -> Result<Channel> {
-    let protocol = alpn(phase)?;
+    let protocol = purpose.alpn();
     let config = client_config(trust, identity, protocol)?;
     let server_name = trust.server_name.clone().ok_or(TransportError::Protocol)?;
     let server_name =
@@ -274,50 +289,56 @@ pub async fn dial(
             .connect(server_name, tcp)
             .await
             .map_err(classify_handshake)?;
-        let peer_leaf_digest = verify_stream(stream.get_ref().1, trust, protocol, phase)?;
-        Ok::<_, TransportError>(VerifiedChannel {
+        let peer_leaf_digest = verify_stream(stream.get_ref().1, Some(trust), protocol)?;
+        Ok::<_, TransportError>(Channel {
             stream: TlsStream::Client(stream),
             peer_leaf_digest,
         })
     };
-    match tokio::time::timeout_at(deadline, handshake).await {
-        Ok(Ok(verified)) => Ok(Channel::new(verified)),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(TransportError::Deadline),
-    }
+    tokio::time::timeout_at(deadline, handshake)
+        .await
+        .map_err(|_| TransportError::Deadline)?
 }
 
+/// Accept a peer. `trust` is `None` exactly for [`ChannelPurpose::Claim`],
+/// which requests no client certificate; every other purpose pins the peer's
+/// transport leaf.
 pub async fn accept(
     socket: TcpStream,
-    trust: &PeerTrust,
+    trust: Option<&PeerTrust>,
     identity: &TransportIdentity,
-    phase: Phase,
+    purpose: ChannelPurpose,
     deadline: tokio::time::Instant,
 ) -> Result<Channel> {
-    let protocol = alpn(phase)?;
-    let config = server_config(trust, identity, protocol, phase)?;
+    let protocol = purpose.alpn();
+    let config = server_config(trust, identity, purpose)?;
     let acceptor = TlsAcceptor::from(Arc::new(config));
     set_tcp_nodelay_best_effort(&socket);
     let handshake = async {
         let stream = acceptor.accept(socket).await.map_err(classify_handshake)?;
-        let peer_leaf_digest = verify_stream(stream.get_ref().1, trust, protocol, phase)?;
-        Ok::<_, TransportError>(VerifiedChannel {
+        let peer_leaf_digest = verify_stream(stream.get_ref().1, trust, protocol)?;
+        Ok::<_, TransportError>(Channel {
             stream: TlsStream::Server(stream),
             peer_leaf_digest,
         })
     };
-    match tokio::time::timeout_at(deadline, handshake).await {
-        Ok(Ok(verified)) => Ok(Channel::new(verified)),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(TransportError::Deadline),
-    }
+    tokio::time::timeout_at(deadline, handshake)
+        .await
+        .map_err(|_| TransportError::Deadline)?
 }
 
 /// Validate saved listener trust and the transport certificate/key pair before binding.
 pub fn validate_listener(trust: &PeerTrust, identity: &TransportIdentity) -> Result<()> {
-    let phase = Phase::Active;
-    server_config(trust, identity, alpn(phase)?, phase)?;
+    server_config(Some(trust), identity, ChannelPurpose::Active)?;
     Ok(())
+}
+
+fn generate_at(side: crate::wire::Side, issued_at: OffsetDateTime) -> Result<TransportIdentity> {
+    generate_with_validity(
+        side,
+        issued_at - time::Duration::minutes(5),
+        issued_at + TRANSPORT_VALIDITY,
+    )
 }
 
 fn generate_with_validity(
@@ -325,6 +346,18 @@ fn generate_with_validity(
     not_before: OffsetDateTime,
     not_after: OffsetDateTime,
 ) -> Result<TransportIdentity> {
+    let (ca, ca_key) = transport_ca(side, not_before, not_after)?;
+    issue_leaf(side, &ca, &ca_key, not_before, not_after)
+}
+
+fn transport_ca(
+    side: crate::wire::Side,
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+) -> Result<(
+    openshell_crypto::pki::Certificate,
+    openshell_crypto::pki::KeyPair,
+)> {
     let ca_key = openshell_crypto::pki::generate_keypair().map_err(|_| TransportError::Identity)?;
     let mut ca_params =
         rcgen::CertificateParams::new(Vec::new()).map_err(|_| TransportError::Identity)?;
@@ -340,7 +373,16 @@ fn generate_with_validity(
     ca_params.not_after = not_after + time::Duration::days(3650);
     let ca = openshell_crypto::pki::self_signed(ca_params, &ca_key)
         .map_err(|_| TransportError::Identity)?;
+    Ok((ca, ca_key))
+}
 
+fn issue_leaf(
+    side: crate::wire::Side,
+    ca: &openshell_crypto::pki::Certificate,
+    ca_key: &openshell_crypto::pki::KeyPair,
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+) -> Result<TransportIdentity> {
     let key = openshell_crypto::pki::generate_keypair().map_err(|_| TransportError::Identity)?;
     let mut leaf_params = rcgen::CertificateParams::new(vec![leaf_name(side).to_string()])
         .map_err(|_| TransportError::Identity)?;
@@ -354,7 +396,7 @@ fn generate_with_validity(
     } else {
         rcgen::ExtendedKeyUsagePurpose::ClientAuth
     }];
-    let leaf = openshell_crypto::pki::signed_by(leaf_params, &key, &ca, &ca_key)
+    let leaf = openshell_crypto::pki::signed_by(leaf_params, &key, ca, ca_key)
         .map_err(|_| TransportError::Identity)?;
     let leaf_digest =
         openshell_crypto::sha256(leaf.der().as_ref()).map_err(|_| TransportError::Crypto)?;
@@ -376,17 +418,6 @@ fn leaf_name(side: crate::wire::Side) -> &'static str {
     match side {
         crate::wire::Side::Laptop => LAPTOP_SERVER_NAME,
         crate::wire::Side::Gateway => "gateway.tether.invalid",
-    }
-}
-
-fn alpn(phase: Phase) -> Result<&'static [u8]> {
-    match phase {
-        Phase::Inviting => Ok(b"openshell-tether-claim/1"),
-        Phase::Claimed | Phase::Issued | Phase::Prepared | Phase::Committed | Phase::Published => {
-            Ok(b"openshell-tether-resume/1")
-        }
-        Phase::Active => Ok(b"openshell-tether/1"),
-        _ => Err(TransportError::Protocol),
     }
 }
 
@@ -413,25 +444,26 @@ fn client_config(
 }
 
 fn server_config(
-    trust: &PeerTrust,
+    trust: Option<&PeerTrust>,
     identity: &TransportIdentity,
-    protocol: &[u8],
-    phase: Phase,
+    purpose: ChannelPurpose,
 ) -> Result<rustls::ServerConfig> {
     let key = PrivateKeyDer::try_from(identity.private_key_pkcs8.clone())
         .map_err(|_| TransportError::Identity)?;
     let builder = openshell_crypto::tls::try_server_builder().map_err(|_| TransportError::Tls)?;
-    let builder = if phase == Phase::Inviting {
-        builder.with_no_client_auth()
-    } else {
-        let roots = root_store(trust)?;
-        let verifier = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            openshell_crypto::tls::configuration_provider(),
-        )
-        .build()
-        .map_err(|_| TransportError::Tls)?;
-        builder.with_client_cert_verifier(verifier)
+    let builder = match (purpose, trust) {
+        (ChannelPurpose::Claim, None) => builder.with_no_client_auth(),
+        (ChannelPurpose::Resume | ChannelPurpose::Active, Some(trust)) => {
+            let roots = root_store(trust)?;
+            let verifier = WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                openshell_crypto::tls::configuration_provider(),
+            )
+            .build()
+            .map_err(|_| TransportError::Tls)?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        _ => return Err(TransportError::Protocol),
     };
     let mut config = builder
         .with_single_cert(
@@ -439,7 +471,7 @@ fn server_config(
             key,
         )
         .map_err(|_| TransportError::Tls)?;
-    config.alpn_protocols = vec![protocol.to_vec()];
+    config.alpn_protocols = vec![purpose.alpn().to_vec()];
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     Ok(config)
 }
@@ -452,47 +484,28 @@ fn root_store(trust: &PeerTrust) -> Result<RootCertStore> {
     Ok(roots)
 }
 
+/// Check the negotiated protocol and, when `trust` is set, the exact peer
+/// leaf. Returns the verified leaf digest.
 fn verify_stream(
-    connection: &impl PeerConnection,
-    trust: &PeerTrust,
+    connection: &rustls::CommonState,
+    trust: Option<&PeerTrust>,
     protocol: &[u8],
-    phase: Phase,
 ) -> Result<Option<[u8; 32]>> {
-    if phase == Phase::Inviting {
-        return Ok(None);
+    if connection.alpn_protocol() != Some(protocol) {
+        return Err(TransportError::Verification);
     }
-    let certificates = connection
-        .tether_peer_certificates()
+    let Some(trust) = trust else {
+        return Ok(None);
+    };
+    let leaf = connection
+        .peer_certificates()
+        .and_then(<[_]>::first)
         .ok_or(TransportError::Verification)?;
-    let leaf = certificates.first().ok_or(TransportError::Verification)?;
     let digest = openshell_crypto::sha256(leaf.as_ref()).map_err(|_| TransportError::Crypto)?;
-    if digest != trust.leaf_digest || connection.tether_alpn_protocol() != Some(protocol) {
+    if digest != trust.leaf_digest {
         return Err(TransportError::Verification);
     }
     Ok(Some(digest))
-}
-
-trait PeerConnection {
-    fn tether_peer_certificates(&self) -> Option<&[CertificateDer<'static>]>;
-    fn tether_alpn_protocol(&self) -> Option<&[u8]>;
-}
-
-impl PeerConnection for rustls::ClientConnection {
-    fn tether_peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
-        self.peer_certificates()
-    }
-    fn tether_alpn_protocol(&self) -> Option<&[u8]> {
-        self.alpn_protocol()
-    }
-}
-
-impl PeerConnection for rustls::ServerConnection {
-    fn tether_peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
-        self.peer_certificates()
-    }
-    fn tether_alpn_protocol(&self) -> Option<&[u8]> {
-        self.alpn_protocol()
-    }
 }
 
 #[cfg(test)]
@@ -507,7 +520,7 @@ mod tests {
     async fn spawn_server(
         server_identity: TransportIdentity,
         client_trust: PeerTrust,
-        phase: Phase,
+        purpose: ChannelPurpose,
     ) -> (String, tokio::task::JoinHandle<Result<Channel>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -515,9 +528,9 @@ mod tests {
             let (socket, _) = listener.accept().await.unwrap();
             accept(
                 socket,
-                &client_trust,
+                Some(&client_trust),
                 &server_identity,
-                phase,
+                purpose,
                 candidate_deadline(tokio::time::Instant::now()),
             )
             .await
@@ -525,25 +538,58 @@ mod tests {
         (address, server)
     }
 
-    async fn assert_rejected(
+    /// Dial a laptop that serves `server_identity` and expect the dialer to
+    /// reject the connection.
+    async fn dial_rejected(
         server_identity: TransportIdentity,
         server_client_trust: PeerTrust,
         client_trust: PeerTrust,
         client_identity: TransportIdentity,
-        client_phase: Phase,
-    ) {
+        client_purpose: ChannelPurpose,
+    ) -> TransportError {
         let (address, server) =
-            spawn_server(server_identity, server_client_trust, Phase::Active).await;
+            spawn_server(server_identity, server_client_trust, ChannelPurpose::Active).await;
         let result = dial(
             &address,
             &client_trust,
             &client_identity,
-            client_phase,
+            client_purpose,
             candidate_deadline(tokio::time::Instant::now()),
         )
         .await;
-        assert!(result.is_err());
         server.abort();
+        match result {
+            Ok(_) => panic!("dialer accepted an unpaired laptop"),
+            Err(error) => error,
+        }
+    }
+
+    /// Dial the laptop with a gateway identity it does not pin and expect the
+    /// accepting laptop to reject it. TLS 1.3 completes the dialer's side of
+    /// the handshake before the server checks the client certificate.
+    async fn accept_rejected(
+        laptop: &TransportIdentity,
+        paired_gateway: &TransportIdentity,
+        dialer: &TransportIdentity,
+    ) -> TransportError {
+        let (address, server) = spawn_server(
+            laptop.clone(),
+            trust(paired_gateway, None),
+            ChannelPurpose::Active,
+        )
+        .await;
+        let _client = dial(
+            &address,
+            &trust(laptop, Some(LAPTOP_SERVER_NAME)),
+            dialer,
+            ChannelPurpose::Active,
+            candidate_deadline(tokio::time::Instant::now()),
+        )
+        .await;
+        match server.await.unwrap() {
+            Ok(_) => panic!("laptop accepted an unpaired gateway"),
+            Err(error) => error,
+        }
     }
 
     #[tokio::test]
@@ -555,14 +601,18 @@ mod tests {
         assert_ne!(laptop.ca_der(), gateway.ca_der());
         assert_ne!(laptop_digest, gateway_digest);
 
-        let (address, server) =
-            spawn_server(laptop.clone(), trust(&gateway, None), Phase::Active).await;
+        let (address, server) = spawn_server(
+            laptop.clone(),
+            trust(&gateway, None),
+            ChannelPurpose::Active,
+        )
+        .await;
         let start = tokio::time::Instant::now();
         let client = dial(
             &address,
             &trust(&laptop, Some(LAPTOP_SERVER_NAME)),
             &gateway,
-            Phase::Active,
+            ChannelPurpose::Active,
             candidate_deadline(start),
         )
         .await
@@ -574,59 +624,72 @@ mod tests {
         // Exact leaf pin.
         let mut wrong_leaf = laptop_digest;
         wrong_leaf[0] ^= 1;
-        assert_rejected(
-            laptop.clone(),
-            trust(&gateway, None),
-            PeerTrust::new(
-                laptop.ca_der().to_vec(),
-                wrong_leaf,
-                Some(LAPTOP_SERVER_NAME),
-            ),
-            gateway.clone(),
-            Phase::Active,
-        )
-        .await;
+        assert!(matches!(
+            dial_rejected(
+                laptop.clone(),
+                trust(&gateway, None),
+                PeerTrust::new(
+                    laptop.ca_der().to_vec(),
+                    wrong_leaf,
+                    Some(LAPTOP_SERVER_NAME),
+                ),
+                gateway.clone(),
+                ChannelPurpose::Active,
+            )
+            .await,
+            TransportError::Verification
+        ));
 
         // Wrong trust anchor.
         let other_laptop = TransportIdentity::generate(Side::Laptop).unwrap();
-        assert_rejected(
-            laptop.clone(),
-            trust(&gateway, None),
-            PeerTrust::new(
-                other_laptop.ca_der().to_vec(),
-                laptop_digest,
-                Some(LAPTOP_SERVER_NAME),
-            ),
-            gateway.clone(),
-            Phase::Active,
-        )
-        .await;
+        assert!(matches!(
+            dial_rejected(
+                laptop.clone(),
+                trust(&gateway, None),
+                PeerTrust::new(
+                    other_laptop.ca_der().to_vec(),
+                    laptop_digest,
+                    Some(LAPTOP_SERVER_NAME),
+                ),
+                gateway.clone(),
+                ChannelPurpose::Active,
+            )
+            .await,
+            TransportError::Verification
+        ));
 
         // Wrong pinned DNS name.
-        assert_rejected(
-            laptop.clone(),
-            trust(&gateway, None),
-            PeerTrust::new(
-                laptop.ca_der().to_vec(),
-                laptop_digest,
-                Some("wrong.tether.invalid"),
-            ),
-            gateway.clone(),
-            Phase::Active,
-        )
-        .await;
+        assert!(matches!(
+            dial_rejected(
+                laptop.clone(),
+                trust(&gateway, None),
+                PeerTrust::new(
+                    laptop.ca_der().to_vec(),
+                    laptop_digest,
+                    Some("wrong.tether.invalid"),
+                ),
+                gateway.clone(),
+                ChannelPurpose::Active,
+            )
+            .await,
+            TransportError::Verification
+        ));
 
-        // Wrong private key for the client certificate.
+        // A certificate with the wrong private key is refused while building
+        // the client configuration, before any connection.
         let mut mismatched_laptop = laptop.clone();
         mismatched_laptop.private_key_pkcs8 = gateway.private_key_pkcs8.clone();
-        assert_rejected(
-            laptop.clone(),
-            trust(&mismatched_laptop, None),
-            trust(&laptop, Some(LAPTOP_SERVER_NAME)),
-            mismatched_laptop,
-            Phase::Active,
-        )
-        .await;
+        assert!(matches!(
+            dial_rejected(
+                laptop.clone(),
+                trust(&mismatched_laptop, None),
+                trust(&laptop, Some(LAPTOP_SERVER_NAME)),
+                mismatched_laptop,
+                ChannelPurpose::Active,
+            )
+            .await,
+            TransportError::Tls
+        ));
 
         // Expired server certificate.
         let expired = generate_with_validity(
@@ -635,24 +698,124 @@ mod tests {
             rcgen::date_time_ymd(2021, 1, 1),
         )
         .unwrap();
-        assert_rejected(
-            expired.clone(),
-            trust(&gateway, None),
-            trust(&expired, Some(LAPTOP_SERVER_NAME)),
-            gateway.clone(),
-            Phase::Active,
-        )
-        .await;
+        assert!(matches!(
+            dial_rejected(
+                expired.clone(),
+                trust(&gateway, None),
+                trust(&expired, Some(LAPTOP_SERVER_NAME)),
+                gateway.clone(),
+                ChannelPurpose::Active,
+            )
+            .await,
+            TransportError::Expired
+        ));
 
-        // Phase/ALPN mismatch.
-        assert_rejected(
+        // Purpose/ALPN mismatch.
+        assert!(matches!(
+            dial_rejected(
+                laptop.clone(),
+                trust(&gateway, None),
+                trust(&laptop, Some(LAPTOP_SERVER_NAME)),
+                gateway.clone(),
+                ChannelPurpose::Claim,
+            )
+            .await,
+            TransportError::Protocol
+        ));
+    }
+
+    #[tokio::test]
+    async fn tether_laptop_rejects_unpaired_gateway() {
+        let laptop = TransportIdentity::generate(Side::Laptop).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let not_after = now + TRANSPORT_VALIDITY;
+        let (ca, ca_key) = transport_ca(Side::Gateway, now, not_after).unwrap();
+        let paired = issue_leaf(Side::Gateway, &ca, &ca_key, now, not_after).unwrap();
+
+        // A gateway from an unrelated transport CA.
+        let unrelated = TransportIdentity::generate(Side::Gateway).unwrap();
+        assert!(matches!(
+            accept_rejected(&laptop, &paired, &unrelated).await,
+            TransportError::Verification
+        ));
+
+        // A different leaf from the paired CA still fails the exact pin.
+        let sibling = issue_leaf(Side::Gateway, &ca, &ca_key, now, not_after).unwrap();
+        assert_eq!(sibling.ca_der(), paired.ca_der());
+        assert_ne!(sibling.leaf_digest(), paired.leaf_digest());
+        assert!(matches!(
+            accept_rejected(&laptop, &paired, &sibling).await,
+            TransportError::Verification
+        ));
+
+        // A claim accepts no peer trust and authenticated purposes require it.
+        let socket_pair = || async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let _client = connect_tcp_nodelay_best_effort(address).await.unwrap();
+            listener.accept().await.unwrap().0
+        };
+        let deadline = candidate_deadline(tokio::time::Instant::now());
+        let paired_trust = trust(&paired, None);
+        assert!(matches!(
+            accept(
+                socket_pair().await,
+                Some(&paired_trust),
+                &laptop,
+                ChannelPurpose::Claim,
+                deadline
+            )
+            .await,
+            Err(TransportError::Protocol)
+        ));
+        assert!(matches!(
+            accept(
+                socket_pair().await,
+                None,
+                &laptop,
+                ChannelPurpose::Active,
+                deadline
+            )
+            .await,
+            Err(TransportError::Protocol)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tether_transport_outlives_grants() {
+        let now = OffsetDateTime::now_utc();
+        for side in [Side::Laptop, Side::Gateway] {
+            let identity = TransportIdentity::generate(side).unwrap();
+            let expiry =
+                openshell_crypto::pki::certificate_expiry_ms(identity.certificate_der()).unwrap();
+            let now_ms = now.unix_timestamp() * 1000;
+            assert!(expiry - now_ms >= openshell_crypto::pki::MAX_CLIENT_VALIDITY_MS);
+        }
+
+        // Saved leaves keep working on every reconnect after the first day.
+        let issued_at = now - time::Duration::hours(25);
+        let laptop = generate_at(Side::Laptop, issued_at).unwrap();
+        let gateway = generate_at(Side::Gateway, issued_at).unwrap();
+        let (address, server) = spawn_server(
             laptop.clone(),
             trust(&gateway, None),
-            trust(&laptop, Some(LAPTOP_SERVER_NAME)),
-            gateway.clone(),
-            Phase::Inviting,
+            ChannelPurpose::Active,
         )
         .await;
+        let client = dial(
+            &address,
+            &trust(&laptop, Some(LAPTOP_SERVER_NAME)),
+            &gateway,
+            ChannelPurpose::Active,
+            candidate_deadline(tokio::time::Instant::now()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.peer_leaf_digest(), Some(laptop.leaf_digest()));
+        assert_eq!(
+            server.await.unwrap().unwrap().peer_leaf_digest(),
+            Some(gateway.leaf_digest())
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -672,7 +835,7 @@ mod tests {
             &address,
             &trust(&laptop, Some(LAPTOP_SERVER_NAME)),
             &gateway,
-            Phase::Active,
+            ChannelPurpose::Active,
             candidate_deadline(start),
         )
         .await;

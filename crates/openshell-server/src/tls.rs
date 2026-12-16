@@ -145,15 +145,16 @@ impl TlsAcceptor {
 
     /// Build an inner tether acceptor using the current gateway identity.
     ///
-    /// Unlike the gateway listener, this acceptor trusts only the public issuer
-    /// from one active tether grant and always requires a matching client
-    /// certificate. The gateway's ordinary client CA is deliberately not used.
+    /// The acceptor serves the certificate resolver of the active
+    /// configuration, so it follows reloads without reading key files. Unlike
+    /// the gateway listener, it trusts only the public issuer from one active
+    /// tether grant and always requires a matching client certificate. The
+    /// gateway's ordinary client CA is deliberately not used.
     pub fn tether_acceptor(
         &self,
         public_client_issuer: &[u8],
     ) -> Result<tokio_rustls::TlsAcceptor> {
-        let certs = load_certs(&self.cert_path)?;
-        let key = load_key(&self.key_path)?;
+        let resolver = self.config.load().cert_resolver.clone();
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from(public_client_issuer.to_vec()))
@@ -167,8 +168,7 @@ impl TlsAcceptor {
         let mut config = openshell_crypto::tls::try_server_builder()
             .map_err(|error| Error::tls(format!("failed to build tether TLS config: {error}")))?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .map_err(|error| Error::tls(format!("invalid gateway server certificate: {error}")))?;
+            .with_cert_resolver(resolver);
         config.alpn_protocols = vec![b"h2".to_vec()];
         Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
     }
