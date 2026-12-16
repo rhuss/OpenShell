@@ -29,6 +29,8 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
+# Tests issue tether credentials from verified requests.
+openshell-crypto = { workspace = true, features = ["csr"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 
