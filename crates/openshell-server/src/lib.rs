@@ -63,6 +63,8 @@ mod supervisor_spread;
 mod telemetry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(unix)]
+pub(crate) mod tether;
 mod tls;
 #[cfg(test)]
 pub(crate) mod tls_test_utils;
@@ -326,6 +328,8 @@ pub(crate) struct ServerStartupConfig {
 /// Server state shared across handlers.
 #[derive(Debug)]
 pub struct ServerState {
+    /// Current gateway TLS identity, made available to tether inner TLS.
+    pub(crate) tls_acceptor: Arc<arc_swap::ArcSwapOption<TlsAcceptor>>,
     pub(crate) discovery: grpc::service_discovery::DiscoveryState,
     /// Process-local bound on active discovery streams.
     pub(crate) discovery_watches: Arc<tokio::sync::Semaphore>,
@@ -711,6 +715,7 @@ impl ServerState {
             config_delivery::ConfigDelivery::for_db_connections(store.max_connections());
         let refresh = provider_refresh::runtime(&store, Some(&credentials), Some(&compute));
         Ok(Self {
+            tls_acceptor: Arc::new(arc_swap::ArcSwapOption::new(None)),
             config,
             store,
             #[cfg(feature = "experimental")]
@@ -1420,6 +1425,25 @@ pub(crate) async fn run_server(
         info!("TLS disabled — accepting plaintext connections");
         None
     };
+    state.tls_acceptor.store(tls_acceptor.clone().map(Arc::new));
+
+    #[cfg(unix)]
+    let tether_worker = if let Some(tether_state_dir) = config.tether_state_dir.clone() {
+        let tether_store = openshell_tether::Store::open(&tether_state_dir).map_err(|error| {
+            Error::config(format!("failed to open tether state directory: {error}"))
+        })?;
+        let tether_state = state.clone();
+        let tether_shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            if let Err(error) =
+                tether::run_gateway(tether_state, tether_store, tether_shutdown).await
+            {
+                error!(error = %error, "gateway tether worker failed");
+            }
+        }))
+    } else {
+        None
+    };
 
     let enable_loopback_service_http = config.service_routing.enable_loopback_service_http;
     let listener_task = tokio::spawn(serve_gateway_listener(
@@ -1567,6 +1591,15 @@ pub(crate) async fn run_server(
         .await;
     if !relays_drained || !connections_drained {
         warn!("Gateway relay drain deadline expired; closing remaining streams");
+    }
+    #[cfg(unix)]
+    if let Some(mut worker) = tether_worker
+        && tokio::time::timeout_at(drain_deadline, &mut worker)
+            .await
+            .is_err()
+    {
+        worker.abort();
+        let _ = worker.await;
     }
     compute_cleanup
         .map_err(|err| Error::execution(format!("gateway shutdown cleanup failed: {err}")))?;

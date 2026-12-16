@@ -631,6 +631,13 @@ struct Cli {
 // `Sandbox` embeds `SandboxCommands`, which is intentionally large.
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Pair this laptop with an outbound gateway.
+    #[cfg(unix)]
+    Tether {
+        #[command(subcommand)]
+        command: openshell_cli::TetherCommand,
+    },
+
     // ===================================================================
     // SANDBOX COMMANDS
     // ===================================================================
@@ -3062,6 +3069,11 @@ async fn run_async() -> Result<()> {
     });
 
     match cli.command {
+        #[cfg(unix)]
+        Some(Commands::Tether { command }) => {
+            return openshell_cli::run_tether(command).await;
+        }
+
         // -----------------------------------------------------------
         // Gateway commands (was `cluster` / `cluster admin`)
         // -----------------------------------------------------------

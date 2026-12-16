@@ -11,6 +11,7 @@
 #   `kubernetes_driver: true` runs the standalone Kubernetes compute driver,
 #   whose binary not every caller builds, so its rows run only when the
 #   caller asks for them (`--kubernetes-driver`).
+#   `desktop_driver: true` similarly selects rows only with `--desktop-driver`.
 # - suites: what a row runs, as `run` flags: `family` (a Cargo workspace under
 #   tests/suites/), and optionally `package`, `disruption`, `test_threads` and
 #   `test_timeout`. The name is the suite's part of the check name.
@@ -23,7 +24,7 @@
 # picks the machine CI runs on.
 
 installers:
-  binaries:                   {}
+  binaries:                   { desktop_driver: true }
   k3s:                        {}
   k3s-corporate-proxy:        {}
   k3s-agent-sandbox-v1:       {}
@@ -86,6 +87,7 @@ suites:
   features/driver-config:             { family: features, package: driver-config }
   features/gateway-mtls:              { family: features, package: gateway-mtls }
   features/gateway-session-migration: { family: features, package: gateway-session-migration, test_threads: 1, test_timeout: 900 }
+  features/gateway-tether:            { family: features, package: gateway-tether, test_timeout: 300 }
   # No rows until a GPU environment exists (#6565).
   features/gpu:                       { family: features, package: gpu, test_timeout: 1200 }
   features/host-gateway:              { family: features, package: host-gateway }
@@ -108,6 +110,9 @@ suites:
   features/transparent-tcp:           { family: features, package: transparent-tcp }
 
 rows:
+  # Desktop build with its Docker compute driver staged in the installer inputs.
+  - { suite: features/gateway-tether, environment: ubuntu-docker-rootful-gateway-tether, installer: binaries }
+
   # Kubernetes (k3s).
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s }

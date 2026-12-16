@@ -407,6 +407,12 @@ pub struct Config {
     /// Optional details gateway mutation records capture.
     pub audit: GatewayAuditConfig,
 
+    /// Absolute owner-only directory for outbound gateway tether state.
+    ///
+    /// `None` keeps tethering disabled. On Unix, the directory must already
+    /// exist with mode `0700` and be owned by the gateway process account.
+    pub tether_state_dir: Option<PathBuf>,
+
     /// Gateway-minted sandbox JWT configuration. When `Some`, the gateway
     /// loads the signing key from disk and accepts gateway-issued sandbox
     /// JWTs as `Principal::Sandbox`. Required for the per-sandbox identity
@@ -1404,6 +1410,7 @@ impl Config {
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],
             mtls_auth: MtlsAuthConfig::default(),
             audit: GatewayAuditConfig::default(),
+            tether_state_dir: None,
             gateway_jwt: None,
             spiffe_broker: None,
             database_url: String::new(),
@@ -1673,6 +1680,66 @@ impl Config {
         self.enable_websocket_tunnel = enabled;
         self
     }
+}
+
+/// Validate the gateway tether state directory without creating anything.
+///
+/// Tethering is disabled when `Config::tether_state_dir` is `None`. A set
+/// directory must be absolute, contain no `.`/`..` components, and on Unix be
+/// an existing non-symlink directory owned by the current account with mode
+/// `0700`. This is deliberately read-only so package preflight can validate
+/// operator provisioning without reserving sockets or writing state.
+pub fn validate_tether_config(config: &Config) -> crate::Result<()> {
+    let Some(path) = config.tether_state_dir.as_ref() else {
+        return Ok(());
+    };
+    let invalid_path = || {
+        crate::Error::config(
+            "gateway tether state_dir must be an absolute path without '.' or '..' components",
+        )
+    };
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(invalid_path());
+    }
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return Err(invalid_path());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_dir() {
+            return Err(crate::Error::config(
+                "gateway tether state_dir must be an existing directory",
+            ));
+        }
+        if metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(crate::Error::config(
+                "gateway tether state_dir must be owned by the gateway account",
+            ));
+        }
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            return Err(crate::Error::config(
+                "gateway tether state_dir must have mode 0700",
+            ));
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        return Err(crate::Error::config(
+            "gateway tethering is only supported on Unix in this release",
+        ));
+    }
+
+    Ok(())
 }
 
 impl Default for ServiceRoutingConfig {
@@ -2419,6 +2486,52 @@ mod tests {
             Config::new(None).with_metrics_tls(tls.clone()).metrics_tls,
             Some(tls)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tether_config_validates_owner_only_state_directory() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let parent = tempfile::tempdir().unwrap();
+        let valid = parent.path().join("tether");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&valid)
+            .unwrap();
+        let mut config = Config::new(None);
+        config.tether_state_dir = Some(valid.clone());
+        super::validate_tether_config(&config).unwrap();
+        assert!(!valid.join("state.json").exists());
+        assert!(!valid.join(".lock").exists());
+
+        for path in [
+            PathBuf::from("tether"),
+            parent.path().join("..").join("tether"),
+            PathBuf::from("/"),
+        ] {
+            config.tether_state_dir = Some(path);
+            assert!(super::validate_tether_config(&config).is_err());
+        }
+
+        let permissive = parent.path().join("permissive");
+        std::fs::create_dir(&permissive).unwrap();
+        std::fs::set_permissions(&permissive, std::fs::Permissions::from_mode(0o755)).unwrap();
+        config.tether_state_dir = Some(permissive);
+        assert!(super::validate_tether_config(&config).is_err());
+
+        let linked = parent.path().join("linked");
+        std::os::unix::fs::symlink(&valid, &linked).unwrap();
+        config.tether_state_dir = Some(linked);
+        assert!(super::validate_tether_config(&config).is_err());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn tether_config_is_unsupported_outside_unix() {
+        let mut config = Config::new(None);
+        config.tether_state_dir = Some(PathBuf::from("/var/lib/openshell/tether"));
+        assert!(super::validate_tether_config(&config).is_err());
     }
 
     #[test]
