@@ -23,8 +23,20 @@ const PLIST: &str = "/Library/LaunchDaemons/ai.openshell.acceptance.tether.plist
 const LABEL: &str = "ai.openshell.acceptance.tether";
 const PORT: u16 = 18443;
 
-fn guest_address() -> Result<String> {
+/// The disposable Tart guest named by `TETHER_TRIAL_VM`. Every guest
+/// operation resolves it here, so a guest without the disposable prefix is
+/// never modified.
+fn trial_vm() -> Result<String> {
     let vm = std::env::var("TETHER_TRIAL_VM")?;
+    ensure!(
+        vm.starts_with("openshell-tether-acceptance-"),
+        "the test needs its own disposable Tart guest"
+    );
+    Ok(vm)
+}
+
+fn guest_address() -> Result<String> {
+    let vm = trial_vm()?;
     let output = StdCommand::new("tart").args(["ip", &vm]).output()?;
     ensure!(
         output.status.success(),
@@ -141,6 +153,7 @@ EXPECT
 #[ignore = "requires a disposable host-only macOS Tart guest"]
 #[tokio::test]
 async fn disposable_prelogin_trial() -> Result<()> {
+    let vm = trial_vm()?;
     let mut fixture = Fixture::new().await?;
     sync_guest_clock().await?;
     let work = fixture.path();
@@ -242,11 +255,6 @@ PLIST
         began.elapsed().as_secs_f64()
     );
     shell("cd $HOME/tether-acceptance; shasum -a 256 -c before.sha").await?;
-    let vm = std::env::var("TETHER_TRIAL_VM")?;
-    ensure!(
-        vm.starts_with("openshell-tether-acceptance-"),
-        "the test needs its own disposable Tart guest"
-    );
     let current_address = guest_address()?;
     let Some((prefix, _)) = current_address.rsplit_once('.') else {
         anyhow::bail!("invalid guest address {current_address}");
