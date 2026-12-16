@@ -414,6 +414,7 @@ fn imported_ca_signs_with_openssl() {
     );
 }
 
+#[cfg(feature = "csr")]
 #[test]
 fn tether_proof_and_usage() {
     init_openssl();
