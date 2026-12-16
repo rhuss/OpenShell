@@ -255,6 +255,75 @@ impl Fixture {
         Ok(grant)
     }
 
+    /// Replace the laptop's published pairing with the committed enrollment
+    /// it saved before publishing, as if enrollment stopped in between.
+    /// Returns the name of the new laptop state directory.
+    pub fn stage_committed_laptop(&mut self) -> Result<&'static str> {
+        use openshell_tether::Record;
+        use openshell_tether::state::{EnrollmentRecord, InvitationRecord};
+        use std::os::unix::fs::PermissionsExt;
+
+        const STAGED: &str = "lap-committed";
+        let Some(Record::ListenerState(listener)) =
+            openshell_tether::Store::open(&self.state)?.read()?
+        else {
+            anyhow::bail!("missing laptop listener state");
+        };
+        let grant = self.saved_grant()?;
+        let staged = self.path().join(STAGED);
+        std::fs::create_dir(&staged)?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
+        let mut store = openshell_tether::Store::open(&staged)?;
+        let generation = store.commit(
+            None,
+            &Record::Invitation(InvitationRecord {
+                invitation_id: listener.enrollment_id,
+                expires_at_ms: 1,
+                secret_digest: [2; 32],
+                laptop_transport_ca: grant.laptop_transport_ca.clone(),
+                laptop_transport_leaf_digest: grant.laptop_transport_leaf_digest,
+                user_key_digest: [7; 32],
+            }),
+        )?;
+        store.commit(
+            Some(generation),
+            &Record::Enrollment(EnrollmentRecord {
+                invitation_id: listener.enrollment_id,
+                pairing_id: listener.pairing_id,
+                expires_at_ms: 1,
+                gateway_transport_leaf_digest: listener.gateway_transport_leaf_digest,
+                gateway_transport_ca: listener.gateway_transport_ca,
+                laptop_transport_identity: listener.laptop_transport_identity,
+                profile_name: GATEWAY.into(),
+                client_key_reference: staged.join("user-key.pem").display().to_string(),
+                listen_address: listener.listen_address,
+                allow_wildcard: listener.allow_wildcard,
+                local_address: listener.local_address,
+                signing_request: vec![1],
+                issuance_receipt: [9; 32],
+                public_client_issuer: grant.public_client_issuer,
+                issued_leaf: grant.issued_leaf,
+                issued_leaf_digest: grant.issued_leaf_digest,
+                server_ca: grant.server_ca,
+                subject: grant.subject,
+                publication_phase: openshell_tether::wire::Phase::Committed,
+                credential_expires_at_ms: grant.expires_at_ms,
+                commit_receipt: grant.commit_receipt,
+            }),
+        )?;
+        self.state = staged;
+        Ok(STAGED)
+    }
+
+    /// The laptop's saved withdrawal.
+    pub fn saved_laptop_withdrawal(&self) -> Result<openshell_tether::state::RevocationRecord> {
+        let store = openshell_tether::Store::open(&self.state)?;
+        let Some(openshell_tether::Record::Revocation(revoked)) = store.read()? else {
+            anyhow::bail!("missing laptop withdrawal");
+        };
+        Ok(revoked)
+    }
+
     pub async fn interrupt_publication(&self, after_commit: bool) -> Result<()> {
         use openshell_tether::session::Session;
         use openshell_tether::transport::{

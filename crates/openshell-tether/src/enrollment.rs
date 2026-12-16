@@ -36,7 +36,7 @@ pub enum EnrollmentError {
     )]
     Occupied,
     #[error(
-        "the gateway committed the saved tether enrollment; run tether invite --resume, then ask the gateway owner to run tether approve again with the same invitation"
+        "the gateway committed the saved tether enrollment; finish it with tether invite --resume while the gateway owner runs tether approve again with the same invitation, or revoke it with tether revoke"
     )]
     Committed,
     #[error(
