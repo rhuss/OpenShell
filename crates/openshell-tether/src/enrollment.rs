@@ -9,7 +9,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::diagnostics::utc_now_ms;
-use crate::revocation::{RevocationError, abandon_expired_laptop_delivery};
+use crate::revocation::{RevocationError, abandon_expired_laptop_delivery, withdraw};
 use crate::state::{
     EnrollmentRecord, InvitationRecord, Record, StateError, StoredTransportIdentity,
 };
@@ -36,7 +36,7 @@ pub enum EnrollmentError {
     )]
     Occupied,
     #[error(
-        "the gateway committed the saved tether enrollment; finish it with tether invite --resume, then revoke it if needed"
+        "the gateway committed the saved tether enrollment; run tether invite --resume, then ask the gateway owner to run tether approve again with the same invitation"
     )]
     Committed,
     #[error(
@@ -155,22 +155,20 @@ pub struct GrantPayload {
 ///
 /// A fresh invitation replaces no state, an unclaimed invitation, an
 /// enrollment the gateway never committed whose invitation expired by
-/// `now_ms`, or a withdrawn laptop pairing with nothing left to deliver. A
-/// laptop withdrawal still owed to the gateway is replaceable once its
-/// withdrawn credential expired by `now_ms`, because the gateway never dials
-/// an expired pairing. Any other record belongs to an enrollment or pairing
-/// still in progress.
+/// `now_ms`, or a withdrawn laptop pairing with nothing left to deliver.
+/// A committed enrollment and a laptop withdrawal still owed to the gateway
+/// are replaceable once their dedicated credential expired by `now_ms`,
+/// because the gateway never dials an expired pairing. Any other record
+/// belongs to an enrollment or pairing still in progress.
 pub fn check_fresh_invite(store: &Store, now_ms: i64) -> Result<()> {
     match store.read()? {
         None | Some(Record::Invitation(_)) => Ok(()),
-        // Once its credential expired, revoking discards it instead.
-        Some(Record::Enrollment(enrollment))
-            if enrollment.committed() && now_ms < enrollment.credential_expires_at_ms =>
-        {
-            Err(EnrollmentError::Committed)
-        }
         Some(Record::Enrollment(enrollment)) if enrollment.committed() => {
-            Err(EnrollmentError::Occupied)
+            if now_ms < enrollment.credential_expires_at_ms {
+                Err(EnrollmentError::Committed)
+            } else {
+                Ok(())
+            }
         }
         Some(Record::Enrollment(enrollment)) if now_ms >= enrollment.expires_at_ms => Ok(()),
         Some(Record::Revocation(revoked)) if revoked.side == Side::Laptop => {
@@ -191,8 +189,8 @@ pub fn check_fresh_invite(store: &Store, now_ms: i64) -> Result<()> {
 /// Create a fresh one-use invitation and export it to a new private file.
 ///
 /// The invitation replaces the saved state when [`check_fresh_invite`]
-/// allows it, after dropping the delivery obligation of an expired laptop
-/// withdrawal.
+/// allows it, after discarding an expired committed enrollment and dropping
+/// the delivery obligation of an expired laptop withdrawal.
 pub fn invite(store: &mut Store, output: &Path, user_key: [u8; 32]) -> Result<Invitation> {
     invite_at(
         store,
@@ -202,6 +200,20 @@ pub fn invite(store: &mut Store, output: &Path, user_key: [u8; 32]) -> Result<In
     )
 }
 
+/// Discard a committed enrollment whose dedicated credential expired by
+/// `now_ms`. Like a revoke, it leaves a confirmed withdrawal with nothing to
+/// deliver, which a fresh invitation may replace.
+fn discard_expired_enrollment(store: &mut Store, now_ms: i64) -> Result<()> {
+    if let Some(Record::Enrollment(enrollment)) = store.read()?
+        && enrollment.committed()
+        && enrollment.credential_expires_at_ms <= now_ms
+    {
+        let generation = store.generation()?.ok_or(EnrollmentError::Protocol)?;
+        withdraw(store, enrollment.pairing_id, generation)?;
+    }
+    Ok(())
+}
+
 fn invite_at(
     store: &mut Store,
     output: &Path,
@@ -209,6 +221,7 @@ fn invite_at(
     now_ms: i64,
 ) -> Result<Invitation> {
     check_fresh_invite(store, now_ms)?;
+    discard_expired_enrollment(store, now_ms)?;
     abandon_expired_laptop_delivery(store, now_ms)?;
     let transport = TransportIdentity::generate(Side::Laptop)?;
     let secret = openshell_crypto::random_bytes::<32>()?;
@@ -596,13 +609,24 @@ mod tests {
         committed.publication_phase = Phase::Committed;
         let expected = store.generation().unwrap();
         store
-            .commit(expected, &Record::Enrollment(committed))
+            .commit(expected, &Record::Enrollment(committed.clone()))
             .unwrap();
         let output = directory.path().join("invitation-2.json");
         assert!(matches!(
             invite(&mut store, &output, [7; 32]),
             Err(EnrollmentError::Committed)
         ));
+        assert!(!output.exists());
+
+        // Once its credential expired, a fresh invitation discards it.
+        committed.credential_expires_at_ms = 1;
+        let expected = store.generation().unwrap();
+        store
+            .commit(expected, &Record::Enrollment(committed))
+            .unwrap();
+        let fresh = invite(&mut store, &output, [7; 32]).unwrap();
+        assert!(matches!(store.read().unwrap(),
+            Some(Record::Invitation(saved)) if saved == fresh.record));
     }
 
     fn listener_state(published_leaf: Vec<u8>) -> ListenerStateRecord {
@@ -641,7 +665,7 @@ mod tests {
         store
             .commit(None, &Record::ListenerState(laptop.clone()))
             .unwrap();
-        crate::revocation::withdraw(&mut store, laptop.pairing_id, 1).unwrap();
+        withdraw(&mut store, laptop.pairing_id, 1).unwrap();
         let fresh = invite(
             &mut store,
             &directory.path().join("invitation.json"),
@@ -667,7 +691,7 @@ mod tests {
         store
             .commit(None, &Record::ListenerState(laptop.clone()))
             .unwrap();
-        let pending = crate::revocation::withdraw(&mut store, laptop.pairing_id, 1).unwrap();
+        let pending = withdraw(&mut store, laptop.pairing_id, 1).unwrap();
         let expiry = pending.delivery_expires_at_ms().unwrap();
         let output = directory.path().join("invitation.json");
         assert!(matches!(
