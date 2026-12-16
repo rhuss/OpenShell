@@ -443,7 +443,10 @@ async fn read_frame(stream: &mut UnixStream) -> Result<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{GrantRecord, StoredTransportIdentity};
+    use crate::state::{
+        GrantRecord, ListenerStateRecord, RevocationControl, RevocationEndpoint, RevocationRecord,
+        StoredTransportIdentity,
+    };
     use crate::wire::{Operation, PairId, Phase};
     use std::os::unix::fs::PermissionsExt;
 
@@ -518,6 +521,85 @@ mod tests {
         drop(stale_control);
         drop(stale_store);
         assert!(!live_path.exists());
+    }
+
+    #[test]
+    fn tether_stopped_laptop_withdrawal_expiry() {
+        let pairing_id = PairId([22; 16]);
+        let identity = || StoredTransportIdentity {
+            certificate_der: vec![4],
+            private_key_pkcs8: vec![5],
+        };
+        let listen = RevocationEndpoint::Listen {
+            address: "192.0.2.10:18443".into(),
+            allow_wildcard: false,
+        };
+        let listener = Record::ListenerState(ListenerStateRecord {
+            pairing_id,
+            generation: 1,
+            gateway_transport_ca: vec![2],
+            gateway_transport_leaf_digest: [3; 32],
+            laptop_transport_identity: identity(),
+            listen_address: "192.0.2.10:18443".into(),
+            allow_wildcard: false,
+            local_address: "127.0.0.1:17671".into(),
+            publication_receipt: [6; 32],
+            enrollment_id: [7; 32],
+            published_leaf: vec![8],
+        });
+        let revoke = Frame {
+            version: 1,
+            operation: Operation::Revoke,
+            pair_id: Some(pairing_id),
+            enrollment_id: None,
+            generation: None,
+            receipt: None,
+            status: None,
+            data: None,
+            failure: None,
+            message: None,
+        };
+        let future = 4_000_000_000_000;
+        // Asking again after the withdrawn credential expired drops the
+        // delivery obligation; before that, the reply names the expiry.
+        for (credential_expires_at_ms, revocation, expires_at) in [
+            (1, RevocationStatus::Confirmed, None),
+            (future, RevocationStatus::Pending, Some(future)),
+        ] {
+            let directory = owner_tempdir();
+            let mut store = Store::open(directory.path()).unwrap();
+            store.commit(None, &listener).unwrap();
+            let pending = RevocationRecord {
+                pairing_id,
+                generation: 2,
+                dedicated_leaf_digest: Some([9; 32]),
+                decided_at_ms: 1,
+                status: RevocationStatus::Pending,
+                receipt: [10; 32],
+                enrollment_id: [7; 32],
+                side: Side::Laptop,
+                control: Some(RevocationControl {
+                    peer_ca: vec![2],
+                    peer_leaf_digest: [3; 32],
+                    identity: identity(),
+                    commit_receipt: [6; 32],
+                    endpoint: listen.clone(),
+                    credential_expires_at_ms,
+                }),
+            };
+            store.commit(Some(1), &Record::Revocation(pending)).unwrap();
+
+            let reply = revoke_stopped(&mut store, revoke.clone()).unwrap();
+            assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+            let status = reply.status.unwrap();
+            assert_eq!(status.revocation, revocation);
+            assert_eq!(status.expires_at, expires_at);
+            let Some(Record::Revocation(saved)) = store.read().unwrap() else {
+                panic!("withdrawal missing");
+            };
+            assert_eq!(saved.status, revocation);
+            assert_eq!(saved.control.is_some(), expires_at.is_some());
+        }
     }
 
     #[tokio::test]

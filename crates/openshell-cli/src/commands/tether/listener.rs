@@ -451,14 +451,16 @@ async fn run_withdrawal_listener(
     shutdown: impl Future<Output = ()>,
     diagnostics: &ListenerDiagnostics,
 ) -> Result<()> {
-    if abandon_expired_delivery(&mut store)? {
+    tokio::pin!(shutdown);
+    if !flush_withdrawal(&mut store, &mut owner, diagnostics, shutdown.as_mut()).await?
+        || abandon_expired_delivery(&mut store)?
+    {
         return Ok(());
     }
     let Some(expires_at_ms) = record.delivery_expires_at_ms() else {
         eprintln!("Tether pairing revoked. Run tether invite to enroll again.");
         return Ok(());
     };
-    tokio::pin!(shutdown);
     let bind = async {
         tokio::select! {
             peer = PeerListener::bind_withdrawal(&record, diagnostics) => Some(peer),
@@ -479,11 +481,34 @@ async fn run_withdrawal_listener(
             Box::pin(serve_pending(store, owner, peer?, shutdown, diagnostics)).await
         }
         Step::Done(None) => {
-            abandon_expired_delivery(&mut store)?;
+            if flush_withdrawal(&mut store, &mut owner, diagnostics, shutdown.as_mut()).await? {
+                abandon_expired_delivery(&mut store)?;
+            }
             Ok(())
         }
         Step::Shutdown | Step::Revoked => Ok(()),
     }
+}
+
+/// Save a staged withdrawal, retrying a failed write every second while
+/// local access stays blocked and the owner socket keeps answering.
+///
+/// Returns `false` when the listener stops instead.
+async fn flush_withdrawal(
+    store: &mut Store,
+    owner: &mut Control,
+    diagnostics: &ListenerDiagnostics,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
+) -> Result<bool> {
+    while let Err(error) = store.flush_withdrawal() {
+        tracing::warn!(%error, "failed to persist tether withdrawal");
+        let retry = tokio::time::sleep(Duration::from_secs(1));
+        let step = with_owner(store, owner, diagnostics, shutdown.as_mut(), false, retry).await?;
+        if !matches!(step, Step::Done(())) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Drop a saved laptop withdrawal's delivery obligation once the withdrawn
@@ -516,24 +541,9 @@ async fn serve_pending(
     tokio::pin!(shutdown);
     eprintln!("Tether listener waiting to reconcile withdrawal.");
     loop {
-        if let Err(error) = store.flush_withdrawal() {
-            tracing::warn!(%error, "failed to persist tether withdrawal");
-            let retry = tokio::time::sleep(Duration::from_secs(1));
-            let step = with_owner(
-                &mut store,
-                &mut owner,
-                diagnostics,
-                shutdown.as_mut(),
-                false,
-                retry,
-            )
-            .await?;
-            if !matches!(step, Step::Done(())) {
-                return Ok(());
-            }
-            continue;
-        }
-        if abandon_expired_delivery(&mut store)? {
+        if !flush_withdrawal(&mut store, &mut owner, diagnostics, shutdown.as_mut()).await?
+            || abandon_expired_delivery(&mut store)?
+        {
             return Ok(());
         }
         let Some(Record::Revocation(revoked)) = store.read().into_diagnostic()? else {
