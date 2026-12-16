@@ -7,14 +7,13 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::revocation::{RevocationError, withdraw};
+use crate::revocation::{RevocationError, abandon_expired_laptop_delivery, withdraw};
 use crate::state::Record;
 use crate::store::Store;
 use crate::wire::{
-    FailureKind, Frame, MAX_RECORD_BYTES, Operation, Phase, RevocationStatus, Side, Status,
+    FailureKind, Frame, Operation, Phase, RevocationStatus, Side, Status, WireError,
 };
 use openshell_crypto::pki::certificate_expiry_ms;
 
@@ -39,7 +38,16 @@ pub enum ControlError {
     #[error(transparent)]
     Revocation(#[from] RevocationError),
     #[error(transparent)]
-    Wire(#[from] crate::wire::WireError),
+    Wire(WireError),
+}
+
+impl From<WireError> for ControlError {
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::Io(error) => Self::Io(error),
+            error => Self::Wire(error),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +122,7 @@ impl Control {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             if let Ok(response) = receiver.await {
-                let _ = write_frame(&mut stream, &response).await;
+                let _ = crate::wire::write_frame(&mut stream, &response).await;
             }
         });
         Ok(ControlRequest { frame, peer, reply })
@@ -157,7 +165,7 @@ async fn request_once(directory: &Path, command: &Frame) -> Result<Frame> {
             if !peer.is_owner() {
                 return Err(ControlError::Forbidden);
             }
-            write_frame(&mut stream, command).await?;
+            crate::wire::write_frame(&mut stream, command).await?;
             let response = read_frame(&mut stream).await?;
             if response.version != 1 {
                 return Err(ControlError::Protocol);
@@ -260,11 +268,10 @@ pub fn inspect_response(command: &Frame, record: Option<&Record>) -> Frame {
             status.side = Side::Laptop;
             status.state = Phase::Incomplete;
             status.peer_fingerprint = Some(enrollment.gateway_transport_leaf_digest);
-            status.expires_at = Some(match enrollment.publication_phase {
-                Phase::Committed | Phase::Published | Phase::Active => {
-                    enrollment.credential_expires_at_ms
-                }
-                _ => enrollment.expires_at_ms,
+            status.expires_at = Some(if enrollment.committed() {
+                enrollment.credential_expires_at_ms
+            } else {
+                enrollment.expires_at_ms
             });
         }
         Some(Record::Grant(grant)) => {
@@ -296,19 +303,12 @@ pub fn inspect_response(command: &Frame, record: Option<&Record>) -> Frame {
             .into_iter()
             .filter_map(certificate_expiry_ms)
             .min();
-            status.state = if listener.revocation_receipt.is_some() {
-                Phase::Revoked
-            } else {
-                Phase::Stopped
-            };
-        }
-        Some(Record::Registration(registration)) => {
-            status.side = Side::Laptop;
             status.state = Phase::Stopped;
-            status.pairing_id = Some(registration.pairing_id);
-            status.local_endpoint = Some(registration.endpoint.clone());
         }
-        _ => {}
+        Some(Record::Revocation(revoked)) => {
+            status.expires_at = revoked.delivery_expires_at_ms();
+        }
+        None => {}
     }
     if matches!(status.state, Phase::Stopped | Phase::Incomplete)
         && status
@@ -339,16 +339,11 @@ pub fn status_response(command: &Frame, record: Option<&Record>) -> Frame {
             RevocationStatus::None,
         ),
         Some(Record::ListenerState(record)) => (
-            record.phase,
+            Phase::Active,
             Some(record.pairing_id),
             Some(record.generation),
-            if record.revocation_receipt.is_some() {
-                RevocationStatus::Confirmed
-            } else {
-                RevocationStatus::None
-            },
+            RevocationStatus::None,
         ),
-        Some(Record::Registration(_)) => (Phase::Published, None, None, RevocationStatus::None),
         Some(Record::Revocation(record)) => (
             match record.status {
                 RevocationStatus::Pending => Phase::RevocationPending,
@@ -374,7 +369,7 @@ pub fn status_response(command: &Frame, record: Option<&Record>) -> Frame {
             Some(listener.local_address.clone()),
         ),
         Some(Record::Revocation(revoked)) => (
-            revoked.side.unwrap_or(Side::Gateway),
+            revoked.side,
             revoked
                 .control
                 .as_ref()
@@ -413,7 +408,13 @@ pub fn status_response(command: &Frame, record: Option<&Record>) -> Frame {
     }
 }
 
+/// Withdraw the saved pairing for an owner request answered from saved state.
+///
+/// Asking again after a laptop withdrawal's credential expired drops its
+/// delivery obligation, because the gateway no longer dials that pairing.
 pub fn revoke_stopped(store: &mut Store, command: Frame) -> Result<Frame> {
+    let now_ms = crate::diagnostics::utc_now_ms().ok_or(ControlError::Protocol)?;
+    abandon_expired_laptop_delivery(store, now_ms)?;
     let record = store.read()?.ok_or(ControlError::Protocol)?;
     let pairing = record.pairing_id().ok_or(ControlError::Protocol)?;
     let generation = store.generation()?.ok_or(ControlError::Protocol)?;
@@ -427,35 +428,22 @@ pub fn revoke_stopped(store: &mut Store, command: Frame) -> Result<Frame> {
     }
     let revoked = withdraw(store, pairing, generation)?;
     let mut reply = revoked.frame(Operation::RevokeAcknowledged);
-    reply.status = status_response(&command, Some(&Record::Revocation(revoked))).status;
+    reply.status = inspect_response(&command, Some(&Record::Revocation(revoked))).status;
     Ok(reply)
 }
 
-async fn write_frame(stream: &mut UnixStream, frame: &Frame) -> Result<()> {
-    let bytes = crate::wire::encode(frame)?;
-    stream.write_all(&bytes).await?;
-    Ok(())
-}
-
+/// Read one record; a peer that closes first reports an unexpected end of
+/// stream so idempotent requests can retry across an owner transition.
 async fn read_frame(stream: &mut UnixStream) -> Result<Frame> {
-    let mut length = [0; 4];
-    stream.read_exact(&mut length).await?;
-    let record_len = u32::from_be_bytes(length);
-    if record_len == 0 || record_len as usize > MAX_RECORD_BYTES {
-        return Err(ControlError::Protocol);
-    }
-    let mut record = vec![0; record_len as usize];
-    stream.read_exact(&mut record).await?;
-    let mut wire = Vec::with_capacity(length.len() + record.len());
-    wire.extend_from_slice(&length);
-    wire.extend_from_slice(&record);
-    Ok(crate::wire::decode(&wire)?)
+    crate::wire::read_frame(stream)
+        .await?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{GrantRecord, TransportIdentity};
+    use crate::state::{GrantRecord, StoredTransportIdentity};
     use crate::wire::{Operation, PairId, Phase};
     use std::os::unix::fs::PermissionsExt;
 
@@ -546,7 +534,7 @@ mod tests {
                 addresses: vec!["127.0.0.1:18443".into()],
                 laptop_transport_ca: vec![2],
                 laptop_transport_leaf_digest: [3; 32],
-                gateway_transport_identity: TransportIdentity {
+                gateway_transport_identity: StoredTransportIdentity {
                     certificate_der: vec![4],
                     private_key_pkcs8: vec![5],
                 },

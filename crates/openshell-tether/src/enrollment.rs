@@ -7,12 +7,15 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
 
-use crate::state::{EnrollmentRecord, InvitationRecord, Record, StateError};
+use crate::diagnostics::utc_now_ms;
+use crate::revocation::{RevocationError, abandon_expired_laptop_delivery};
+use crate::state::{
+    EnrollmentRecord, InvitationRecord, Record, StateError, StoredTransportIdentity,
+};
 use crate::store::Store;
 use crate::transport::{Channel, TransportIdentity};
-use crate::wire::{Frame, MAX_RECORD_BYTES, Operation, Phase, Side};
+use crate::wire::{Frame, MAX_RECORD_BYTES, Operation, Phase, RevocationStatus, Side, WireError};
 
 const INVITATION_LIFETIME_MS: i64 = 10 * 60 * 1000;
 
@@ -20,7 +23,7 @@ type Result<T, E = EnrollmentError> = std::result::Result<T, E>;
 
 #[derive(Debug, Error)]
 pub enum EnrollmentError {
-    #[error("tether candidate deadline exceeded")]
+    #[error("tether peer did not reply in time")]
     Deadline,
     #[error("tether enrollment protocol is invalid")]
     Protocol,
@@ -28,18 +31,41 @@ pub enum EnrollmentError {
     Expired,
     #[error("tether invitation secret is invalid")]
     InvalidSecret,
+    #[error(
+        "tether state holds an enrollment or pairing in progress; revoke it or wait for its invitation to expire"
+    )]
+    Occupied,
+    #[error(
+        "the gateway committed the saved tether enrollment; finish it with tether invite --resume, then revoke it if needed"
+    )]
+    Committed,
+    #[error(
+        "the saved tether withdrawal awaits gateway confirmation; keep tether listen running until the gateway confirms it, or enroll again once the withdrawn credential expires"
+    )]
+    WithdrawalPending,
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
     #[error(transparent)]
     State(#[from] StateError),
     #[error(transparent)]
-    Wire(#[from] crate::wire::WireError),
+    Wire(WireError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Crypto(#[from] openshell_crypto::CryptoError),
     #[error(transparent)]
     Transport(#[from] crate::transport::TransportError),
+    #[error(transparent)]
+    Revocation(#[from] RevocationError),
+}
+
+impl From<WireError> for EnrollmentError {
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::Io(error) => Self::Io(error),
+            error => Self::Wire(error),
+        }
+    }
 }
 
 /// A fresh invitation and the in-memory transport identity that serves it.
@@ -99,9 +125,20 @@ pub struct ClaimPayload {
     pub secret: String,
     pub gateway_transport_ca: String,
     pub gateway_transport_leaf_digest: String,
-    pub public_client_issuer: String,
+}
+
+/// Laptop-local values saved with a claimed enrollment.
+pub struct LocalEnrollment {
     pub profile_name: String,
+    /// Path of the protected staging key for the dedicated user key.
     pub client_key_reference: String,
+    pub listen_address: String,
+    pub allow_wildcard: bool,
+    pub local_address: String,
+    /// Proof-of-possession request for the dedicated user key.
+    pub signing_request: Vec<u8>,
+    /// The transport identity that served the invitation.
+    pub laptop_transport_identity: StoredTransportIdentity,
 }
 
 /// Public certificate material sent with a grant.
@@ -114,8 +151,65 @@ pub struct GrantPayload {
     pub expires_at_ms: i64,
 }
 
+/// Check that a fresh invitation may replace the saved laptop state.
+///
+/// A fresh invitation replaces no state, an unclaimed invitation, an
+/// enrollment the gateway never committed whose invitation expired by
+/// `now_ms`, or a withdrawn laptop pairing with nothing left to deliver. A
+/// laptop withdrawal still owed to the gateway is replaceable once its
+/// withdrawn credential expired by `now_ms`, because the gateway never dials
+/// an expired pairing. Any other record belongs to an enrollment or pairing
+/// still in progress.
+pub fn check_fresh_invite(store: &Store, now_ms: i64) -> Result<()> {
+    match store.read()? {
+        None | Some(Record::Invitation(_)) => Ok(()),
+        // Once its credential expired, revoking discards it instead.
+        Some(Record::Enrollment(enrollment))
+            if enrollment.committed() && now_ms < enrollment.credential_expires_at_ms =>
+        {
+            Err(EnrollmentError::Committed)
+        }
+        Some(Record::Enrollment(enrollment)) if enrollment.committed() => {
+            Err(EnrollmentError::Occupied)
+        }
+        Some(Record::Enrollment(enrollment)) if now_ms >= enrollment.expires_at_ms => Ok(()),
+        Some(Record::Revocation(revoked)) if revoked.side == Side::Laptop => {
+            if revoked.status == RevocationStatus::Confirmed
+                || revoked
+                    .delivery_expires_at_ms()
+                    .is_none_or(|expiry| expiry <= now_ms)
+            {
+                Ok(())
+            } else {
+                Err(EnrollmentError::WithdrawalPending)
+            }
+        }
+        Some(_) => Err(EnrollmentError::Occupied),
+    }
+}
+
 /// Create a fresh one-use invitation and export it to a new private file.
+///
+/// The invitation replaces the saved state when [`check_fresh_invite`]
+/// allows it, after dropping the delivery obligation of an expired laptop
+/// withdrawal.
 pub fn invite(store: &mut Store, output: &Path, user_key: [u8; 32]) -> Result<Invitation> {
+    invite_at(
+        store,
+        output,
+        user_key,
+        utc_now_ms().ok_or(EnrollmentError::Protocol)?,
+    )
+}
+
+fn invite_at(
+    store: &mut Store,
+    output: &Path,
+    user_key: [u8; 32],
+    now_ms: i64,
+) -> Result<Invitation> {
+    check_fresh_invite(store, now_ms)?;
+    abandon_expired_laptop_delivery(store, now_ms)?;
     let transport = TransportIdentity::generate(Side::Laptop)?;
     let secret = openshell_crypto::random_bytes::<32>()?;
     let secret_digest = openshell_crypto::sha256(&secret)?;
@@ -128,7 +222,6 @@ pub fn invite(store: &mut Store, output: &Path, user_key: [u8; 32]) -> Result<In
         ]
         .concat(),
     )?;
-    let now_ms = system_time_ms().ok_or(EnrollmentError::Protocol)?;
     let expires_at_ms = now_ms + INVITATION_LIFETIME_MS;
     let record = InvitationRecord {
         invitation_id,
@@ -148,8 +241,13 @@ pub fn invite(store: &mut Store, output: &Path, user_key: [u8; 32]) -> Result<In
     Ok(Invitation { record, transport })
 }
 
-/// Verify and durably claim an invitation.
-pub fn claim(store: &mut Store, request: &Frame, now_ms: i64) -> Result<EnrollmentRecord> {
+/// Verify a one-use claim and durably save the complete claimed enrollment.
+pub fn claim(
+    store: &mut Store,
+    request: &Frame,
+    now_ms: i64,
+    local: LocalEnrollment,
+) -> Result<EnrollmentRecord> {
     if request.version != 1 || request.operation != Operation::Claim {
         return Err(EnrollmentError::Protocol);
     }
@@ -171,7 +269,7 @@ pub fn claim(store: &mut Store, request: &Frame, now_ms: i64) -> Result<Enrollme
         .decode(payload.secret.as_bytes())
         .map_err(|_| EnrollmentError::Protocol)?;
     let supplied_digest = openshell_crypto::sha256(&secret)?;
-    if !openshell_crypto::pki::secret_matches(&invitation.secret_digest, &supplied_digest)? {
+    if !openshell_crypto::pki::secret_matches(&invitation.secret_digest, &supplied_digest) {
         return Err(EnrollmentError::InvalidSecret);
     }
     if invitation.user_key_digest == [0; 32] {
@@ -199,13 +297,13 @@ pub fn claim(store: &mut Store, request: &Frame, now_ms: i64) -> Result<Enrollme
         expires_at_ms: invitation.expires_at_ms,
         gateway_transport_leaf_digest: gateway_leaf_digest,
         gateway_transport_ca,
-        laptop_transport_identity: crate::state::TransportIdentity::default(),
-        profile_name: payload.profile_name,
-        client_key_reference: payload.client_key_reference,
-        listen_address: String::new(),
-        allow_wildcard: false,
-        local_address: String::new(),
-        signing_request: payload_bytes.to_vec(),
+        laptop_transport_identity: local.laptop_transport_identity,
+        profile_name: local.profile_name,
+        client_key_reference: local.client_key_reference,
+        listen_address: local.listen_address,
+        allow_wildcard: local.allow_wildcard,
+        local_address: local.local_address,
+        signing_request: local.signing_request,
         issuance_receipt: receipt,
         public_client_issuer: Vec::new(),
         issued_leaf: Vec::new(),
@@ -221,53 +319,17 @@ pub fn claim(store: &mut Store, request: &Frame, now_ms: i64) -> Result<Enrollme
     Ok(enrollment)
 }
 
-/// Advance a claimed enrollment while preserving its durable identities.
-pub fn advance(store: &mut Store, event: Frame) -> Result<Phase> {
-    if event.version != 1 {
-        return Err(EnrollmentError::Protocol);
-    }
-    let Some(Record::Enrollment(mut current)) = store.read()? else {
-        return Err(EnrollmentError::Protocol);
-    };
-    if event.pair_id != Some(current.pairing_id)
-        || event.enrollment_id != Some(current.invitation_id)
-    {
-        return Err(EnrollmentError::Protocol);
-    }
-
-    match event.operation {
-        Operation::Resume => {}
-        Operation::CertificateRequest => {
-            current.signing_request = event.data.ok_or(EnrollmentError::Protocol)?;
-            current.publication_phase = Phase::Claimed;
-        }
-        Operation::Grant => {
-            current.issuance_receipt = event.receipt.ok_or(EnrollmentError::Protocol)?;
-            current.publication_phase = Phase::Issued;
-        }
-        Operation::Prepared => current.publication_phase = Phase::Prepared,
-        Operation::Committed => current.publication_phase = Phase::Committed,
-        Operation::Published => current.publication_phase = Phase::Published,
-        Operation::PublicationAcknowledged => current.publication_phase = Phase::Active,
-        _ => return Err(EnrollmentError::Protocol),
-    }
-
-    let phase = current.publication_phase;
-    let expected = store.generation()?;
-    store.commit(expected, &Record::Enrollment(current))?;
-    Ok(phase)
-}
-
-/// Read one authenticated candidate record within the transport deadline.
-pub async fn verify_candidate(
-    channel: &mut Channel,
-    _phase: Phase,
-    deadline: tokio::time::Instant,
-) -> Result<Frame> {
-    let frame = tokio::time::timeout_at(deadline, read_frame(channel))
+/// Read the peer's next enrollment record before `deadline`.
+///
+/// A peer that closes the channel first reports an unexpected end of stream,
+/// and an error record is rejected as a protocol failure. The caller checks
+/// that the record answers its request.
+pub async fn read_reply(channel: &mut Channel, deadline: tokio::time::Instant) -> Result<Frame> {
+    let frame = tokio::time::timeout_at(deadline, crate::wire::read_frame(channel))
         .await
-        .map_err(|_| EnrollmentError::Deadline)??;
-    if frame.version != 1 || frame.operation == Operation::Error {
+        .map_err(|_| EnrollmentError::Deadline)??
+        .ok_or_else(|| EnrollmentError::Io(std::io::ErrorKind::UnexpectedEof.into()))?;
+    if frame.operation == Operation::Error {
         return Err(EnrollmentError::Protocol);
     }
     Ok(frame)
@@ -317,35 +379,11 @@ fn decode_digest(value: &str) -> Result<[u8; 32]> {
         .map_err(|_| EnrollmentError::Protocol)
 }
 
-fn system_time_ms() -> Option<i64> {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_millis(),
-    )
-    .ok()
-}
-
-async fn read_frame(channel: &mut Channel) -> Result<Frame> {
-    let mut length = [0; 4];
-    channel.read_exact(&mut length).await?;
-    let record_len = u32::from_be_bytes(length);
-    if record_len == 0 || record_len as usize > MAX_RECORD_BYTES {
-        return Err(EnrollmentError::Protocol);
-    }
-    let mut record = vec![0; record_len as usize];
-    channel.read_exact(&mut record).await?;
-    let mut wire = Vec::with_capacity(length.len() + record.len());
-    wire.extend_from_slice(&length);
-    wire.extend_from_slice(&record);
-    Ok(crate::wire::decode(&wire)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{TransportIdentity, accept, candidate_deadline, dial};
+    use crate::state::ListenerStateRecord;
+    use crate::transport::{ChannelPurpose, PeerTrust, accept, candidate_deadline, dial};
     use crate::wire::PairId;
     use std::os::unix::fs::PermissionsExt;
 
@@ -355,24 +393,16 @@ mod tests {
         directory
     }
 
-    fn invitation_store() -> (tempfile::TempDir, Store, [u8; 32], [u8; 32]) {
-        let directory = owner_tempdir();
-        let mut store = Store::open(directory.path()).unwrap();
-        let user_key = [1; 32];
-        let secret = [2; 32];
-        let secret_digest = openshell_crypto::sha256(&secret).unwrap();
-        let invitation_id = openshell_crypto::sha256(&user_key).unwrap();
-        let transport = TransportIdentity::generate(Side::Laptop).unwrap();
-        let record = InvitationRecord {
-            invitation_id,
-            expires_at_ms: 4_000_000_000_000,
-            secret_digest,
-            laptop_transport_ca: transport.ca_der().to_vec(),
-            laptop_transport_leaf_digest: transport.leaf_digest(),
-            user_key_digest: user_key,
-        };
-        store.commit(None, &Record::Invitation(record)).unwrap();
-        (directory, store, invitation_id, secret)
+    fn local(transport: &TransportIdentity) -> LocalEnrollment {
+        LocalEnrollment {
+            profile_name: "tether-demo".into(),
+            client_key_reference: "/state/user-key.pem".into(),
+            listen_address: "192.0.2.10:18443".into(),
+            allow_wildcard: false,
+            local_address: "127.0.0.1:17671".into(),
+            signing_request: vec![4],
+            laptop_transport_identity: transport.into(),
+        }
     }
 
     fn claim_frame(invitation_id: [u8; 32], secret: [u8; 32], pairing_id: PairId) -> Frame {
@@ -381,9 +411,6 @@ mod tests {
             secret: BASE64.encode(secret),
             gateway_transport_ca: BASE64.encode(gateway.ca_der()),
             gateway_transport_leaf_digest: BASE64.encode(gateway.leaf_digest()),
-            public_client_issuer: BASE64.encode([3; 32]),
-            profile_name: "tether-demo".into(),
-            client_key_reference: "user-key".into(),
         };
         Frame {
             version: 1,
@@ -424,7 +451,12 @@ mod tests {
         let first_secret = invitation_secret(&output);
         let first_request = claim_frame(invitation.record.invitation_id, first_secret, pairing_id);
         assert!(matches!(
-            claim(&mut store, &first_request, invitation.record.expires_at_ms),
+            claim(
+                &mut store,
+                &first_request,
+                invitation.record.expires_at_ms,
+                local(&invitation.transport)
+            ),
             Err(EnrollmentError::Expired)
         ));
 
@@ -448,88 +480,208 @@ mod tests {
 
         let wrong = claim_frame(invitation.record.invitation_id, [3; 32], pairing_id);
         assert!(matches!(
-            claim(&mut store, &wrong, invitation.record.expires_at_ms - 1),
+            claim(
+                &mut store,
+                &wrong,
+                invitation.record.expires_at_ms - 1,
+                local(&invitation.transport)
+            ),
             Err(EnrollmentError::InvalidSecret)
         ));
 
         let request = claim_frame(invitation.record.invitation_id, secret, pairing_id);
-        let claimed = claim(&mut store, &request, invitation.record.expires_at_ms - 1).unwrap();
+        let claimed = claim(
+            &mut store,
+            &request,
+            invitation.record.expires_at_ms - 1,
+            local(&invitation.transport),
+        )
+        .unwrap();
         assert_eq!(claimed.pairing_id, pairing_id);
         assert_eq!(claimed.invitation_id, invitation.record.invitation_id);
         assert_eq!(claimed.expires_at_ms, invitation.record.expires_at_ms);
         assert_eq!(claimed.publication_phase, Phase::Claimed);
+        // The single commit saves the laptop-local values, not claim data.
+        assert_eq!(claimed.profile_name, "tether-demo");
+        assert_eq!(claimed.client_key_reference, "/state/user-key.pem");
+        assert_eq!(claimed.signing_request, vec![4]);
+        assert_eq!(
+            claimed.laptop_transport_identity.certificate_der,
+            invitation.transport.certificate_der()
+        );
+        assert!(
+            matches!(store.read().unwrap(), Some(Record::Enrollment(saved)) if saved == claimed)
+        );
         assert!(matches!(
-            claim(&mut store, &request, invitation.record.expires_at_ms - 1),
+            claim(
+                &mut store,
+                &request,
+                invitation.record.expires_at_ms - 1,
+                local(&invitation.transport)
+            ),
             Err(EnrollmentError::Protocol)
         ));
-        assert!(matches!(
-            claim(&mut store, &request, invitation.record.expires_at_ms),
-            Err(EnrollmentError::Protocol)
-        ));
-        assert!(matches!(store.read().unwrap(), Some(Record::Enrollment(_))));
-
-        let mut request = claim_frame(invitation.record.invitation_id, secret, pairing_id);
-        request.pair_id = Some(PairId([10; 16]));
-        assert!(claim(&mut store, &request, invitation.record.expires_at_ms - 1).is_err());
     }
 
     #[test]
-    fn tether_enrollment_advance_preserves_identity() {
-        let (_directory, mut store, invitation_id, secret) = invitation_store();
-        let pairing_id = PairId([9; 16]);
-        let request = claim_frame(invitation_id, secret, pairing_id);
-        claim(&mut store, &request, 1).unwrap();
+    fn tether_fresh_invite_replaces_stale_enrollment() {
+        let directory = owner_tempdir();
+        let mut store = Store::open(directory.path()).unwrap();
+        let output = directory.path().join("invitation.json");
+        let invitation = invite(&mut store, &output, [7; 32]).unwrap();
+        let request = claim_frame(
+            invitation.record.invitation_id,
+            invitation_secret(&output),
+            PairId([9; 16]),
+        );
+        let claimed = claim(
+            &mut store,
+            &request,
+            invitation.record.expires_at_ms - 1,
+            local(&invitation.transport),
+        )
+        .unwrap();
 
-        let event = |operation: Operation, receipt: Option<[u8; 32]>| Frame {
-            version: 1,
-            operation,
-            pair_id: Some(pairing_id),
-            enrollment_id: Some(invitation_id),
-            generation: None,
-            receipt,
-            status: None,
-            data: Some(vec![4]),
-            failure: None,
-            message: None,
+        // An enrollment in progress is not replaced before its invitation expires.
+        let replacement = directory.path().join("invitation-2.json");
+        assert!(matches!(
+            check_fresh_invite(&store, claimed.expires_at_ms - 1),
+            Err(EnrollmentError::Occupied)
+        ));
+        assert!(matches!(
+            invite(&mut store, &replacement, [7; 32]),
+            Err(EnrollmentError::Occupied)
+        ));
+        assert!(!replacement.exists());
+        check_fresh_invite(&store, claimed.expires_at_ms).unwrap();
+
+        // An expired uncommitted enrollment gives way to a fresh invitation.
+        let mut expired = claimed;
+        expired.expires_at_ms = 1;
+        let expected = store.generation().unwrap();
+        store
+            .commit(expected, &Record::Enrollment(expired))
+            .unwrap();
+        let fresh = invite(&mut store, &replacement, [7; 32]).unwrap();
+        assert!(matches!(store.read().unwrap(),
+            Some(Record::Invitation(saved)) if saved == fresh.record));
+
+        // A committed enrollment resumes publication instead.
+        let directory = owner_tempdir();
+        let mut store = Store::open(directory.path()).unwrap();
+        let output = directory.path().join("invitation.json");
+        let invitation = invite(&mut store, &output, [7; 32]).unwrap();
+        claim(
+            &mut store,
+            &claim_frame(
+                invitation.record.invitation_id,
+                invitation_secret(&output),
+                PairId([9; 16]),
+            ),
+            invitation.record.expires_at_ms - 1,
+            local(&invitation.transport),
+        )
+        .unwrap();
+        let Some(Record::Enrollment(mut committed)) = store.read().unwrap() else {
+            panic!("claimed enrollment missing");
         };
-        assert_eq!(
-            advance(&mut store, event(Operation::CertificateRequest, None)).unwrap(),
-            Phase::Claimed
-        );
-        if let Some(Record::Enrollment(mut enrollment)) = store.read().unwrap() {
-            enrollment.laptop_transport_identity = crate::state::TransportIdentity {
-                certificate_der: vec![11],
-                private_key_pkcs8: vec![12],
-            };
-            enrollment.listen_address = "192.0.2.10:18443".into();
-            enrollment.local_address = "127.0.0.1:17671".into();
-            enrollment.public_client_issuer = vec![13];
-            enrollment.issued_leaf = vec![14];
-            enrollment.issued_leaf_digest = [15; 32];
-            enrollment.server_ca = vec![16];
-            enrollment.subject = "alice".into();
-            enrollment.credential_expires_at_ms = enrollment.expires_at_ms;
-            enrollment.commit_receipt = [17; 32];
-            let expected = store.generation().unwrap();
-            store
-                .commit(expected, &Record::Enrollment(enrollment))
-                .unwrap();
+        committed.expires_at_ms = 1;
+        committed.public_client_issuer = vec![13];
+        committed.issued_leaf = vec![14];
+        committed.issued_leaf_digest = [15; 32];
+        committed.server_ca = vec![16];
+        committed.subject = "alice".into();
+        committed.credential_expires_at_ms = 4_000_000_000_000;
+        committed.commit_receipt = [17; 32];
+        committed.publication_phase = Phase::Committed;
+        let expected = store.generation().unwrap();
+        store
+            .commit(expected, &Record::Enrollment(committed))
+            .unwrap();
+        let output = directory.path().join("invitation-2.json");
+        assert!(matches!(
+            invite(&mut store, &output, [7; 32]),
+            Err(EnrollmentError::Committed)
+        ));
+    }
+
+    fn listener_state(published_leaf: Vec<u8>) -> ListenerStateRecord {
+        let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
+        let laptop = TransportIdentity::generate(Side::Laptop).unwrap();
+        ListenerStateRecord {
+            pairing_id: PairId([9; 16]),
+            generation: 1,
+            gateway_transport_ca: gateway.ca_der().to_vec(),
+            gateway_transport_leaf_digest: gateway.leaf_digest(),
+            laptop_transport_identity: (&laptop).into(),
+            listen_address: "192.0.2.10:18443".into(),
+            allow_wildcard: false,
+            local_address: "127.0.0.1:17671".into(),
+            publication_receipt: [2; 32],
+            enrollment_id: [3; 32],
+            published_leaf,
         }
-        assert_eq!(
-            advance(&mut store, event(Operation::Grant, Some([5; 32]))).unwrap(),
-            Phase::Issued
-        );
-        assert_eq!(
-            advance(&mut store, event(Operation::Prepared, Some([5; 32]))).unwrap(),
-            Phase::Prepared
-        );
-        assert_eq!(
-            advance(&mut store, event(Operation::Committed, Some([6; 32]))).unwrap(),
-            Phase::Committed
-        );
-        let mut mismatched = event(Operation::Published, Some([7; 32]));
-        mismatched.pair_id = Some(PairId([11; 16]));
-        assert!(advance(&mut store, mismatched).is_err());
+    }
+
+    #[test]
+    fn tether_invite_after_expired_withdrawal() {
+        // Revoking a pairing whose credential has expired leaves nothing to
+        // deliver, so the laptop may enroll again at once.
+        let directory = owner_tempdir();
+        let mut store = Store::open(directory.path()).unwrap();
+        let key = openshell_crypto::pki::generate_keypair().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        let expired = openshell_crypto::pki::self_signed(params, &key)
+            .unwrap()
+            .der()
+            .to_vec();
+        let laptop = listener_state(expired);
+        store
+            .commit(None, &Record::ListenerState(laptop.clone()))
+            .unwrap();
+        crate::revocation::withdraw(&mut store, laptop.pairing_id, 1).unwrap();
+        let fresh = invite(
+            &mut store,
+            &directory.path().join("invitation.json"),
+            [7; 32],
+        )
+        .unwrap();
+        assert!(matches!(store.read().unwrap(),
+            Some(Record::Invitation(saved)) if saved == fresh.record));
+
+        // A withdrawal still owed to the gateway blocks a new invitation
+        // until the withdrawn credential expires.
+        let directory = owner_tempdir();
+        let mut store = Store::open(directory.path()).unwrap();
+        let request = openshell_crypto::pki::create_request(&key).unwrap();
+        let verified = openshell_crypto::pki::verify_request(&request).unwrap();
+        let chain = openshell_crypto::pki::issue_client(
+            &verified,
+            "alice",
+            utc_now_ms().unwrap() + 86_400_000,
+        )
+        .unwrap();
+        let laptop = listener_state(chain.leaf_der);
+        store
+            .commit(None, &Record::ListenerState(laptop.clone()))
+            .unwrap();
+        let pending = crate::revocation::withdraw(&mut store, laptop.pairing_id, 1).unwrap();
+        let expiry = pending.delivery_expires_at_ms().unwrap();
+        let output = directory.path().join("invitation.json");
+        assert!(matches!(
+            invite(&mut store, &output, [7; 32]),
+            Err(EnrollmentError::WithdrawalPending)
+        ));
+        assert!(matches!(
+            check_fresh_invite(&store, expiry - 1),
+            Err(EnrollmentError::WithdrawalPending)
+        ));
+        assert!(!output.exists());
+        let fresh = invite_at(&mut store, &output, [7; 32], expiry).unwrap();
+        assert!(matches!(store.read().unwrap(),
+            Some(Record::Invitation(saved)) if saved == fresh.record));
     }
 
     #[test]
@@ -543,13 +695,20 @@ mod tests {
         let request = claim_frame(invitation.record.invitation_id, secret, PairId([9; 16]));
         drop(store);
 
+        let transport = invitation.transport;
         let successful_claims = (0..2)
             .map(|_| {
                 let state_dir = state_dir.clone();
                 let request = request.clone();
+                let local = local(&transport);
                 std::thread::spawn(move || {
                     let mut store = Store::open(&state_dir)?;
-                    claim(&mut store, &request, invitation.record.expires_at_ms - 1)
+                    claim(
+                        &mut store,
+                        &request,
+                        invitation.record.expires_at_ms - 1,
+                        local,
+                    )
                 })
             })
             .flat_map(|result| result.join().expect("claim thread"))
@@ -562,66 +721,53 @@ mod tests {
 
     #[tokio::test]
     async fn tether_stalled_enrollment() {
-        async fn stalled_channel() -> (Store, Channel, Channel) {
-            let laptop = TransportIdentity::generate(Side::Laptop).unwrap();
-            let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap().to_string();
-            let server_laptop = laptop.clone();
-            let server_trust = crate::transport::PeerTrust::new(
-                gateway.ca_der().to_vec(),
-                gateway.leaf_digest(),
-                None,
-            );
-            let server = tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.unwrap();
-                let setup_deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_hours(1);
-                accept(
-                    socket,
-                    &server_trust,
-                    &server_laptop,
-                    Phase::Active,
-                    setup_deadline,
-                )
-                .await
-                .unwrap()
-            });
-            let client = dial(
-                &address,
-                &crate::transport::PeerTrust::new(
-                    laptop.ca_der().to_vec(),
-                    laptop.leaf_digest(),
-                    Some("laptop.tether.invalid"),
-                ),
-                &gateway,
-                Phase::Active,
-                tokio::time::Instant::now() + std::time::Duration::from_hours(1),
+        let laptop = TransportIdentity::generate(Side::Laptop).unwrap();
+        let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server_laptop = laptop.clone();
+        let server_trust = PeerTrust::new(gateway.ca_der().to_vec(), gateway.leaf_digest(), None);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let setup_deadline = tokio::time::Instant::now() + std::time::Duration::from_hours(1);
+            accept(
+                socket,
+                Some(&server_trust),
+                &server_laptop,
+                ChannelPurpose::Resume,
+                setup_deadline,
             )
             .await
-            .unwrap();
-            let server = server.await.unwrap();
-            let directory = owner_tempdir();
-            let store = Store::open(directory.path()).unwrap();
-            (store, client, server)
-        }
+            .unwrap()
+        });
+        let mut client = dial(
+            &address,
+            &PeerTrust::new(
+                laptop.ca_der().to_vec(),
+                laptop.leaf_digest(),
+                Some("laptop.tether.invalid"),
+            ),
+            &gateway,
+            ChannelPurpose::Resume,
+            tokio::time::Instant::now() + std::time::Duration::from_hours(1),
+        )
+        .await
+        .unwrap();
+        let server = server.await.unwrap();
 
-        for phase in [Phase::Inviting, Phase::Claimed] {
-            let (store, mut client, server) = stalled_channel().await;
-            let before = store.read().unwrap();
-            tokio::time::pause();
-            let start = tokio::time::Instant::now();
-            assert!(matches!(
-                verify_candidate(&mut client, phase, candidate_deadline(start)).await,
-                Err(EnrollmentError::Deadline)
-            ));
-            assert!(
-                start.elapsed()
-                    <= crate::transport::CANDIDATE_BUDGET + std::time::Duration::from_millis(10)
-            );
-            assert_eq!(store.read().unwrap(), before);
-            tokio::time::resume();
-            drop(server);
-        }
+        // A peer that never sends its record cannot hold the candidate
+        // past its budget.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            read_reply(&mut client, candidate_deadline(start)).await,
+            Err(EnrollmentError::Deadline)
+        ));
+        assert!(
+            start.elapsed()
+                <= crate::transport::CANDIDATE_BUDGET + std::time::Duration::from_millis(10)
+        );
+        tokio::time::resume();
+        drop(server);
     }
 }

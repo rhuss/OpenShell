@@ -59,7 +59,9 @@ Use an `http://` endpoint only for trusted local port-forwarding or a protected 
 
 For an outbound mTLS tether, check `openshell tether --help` on the installed
 CLI. The laptop user runs `tether invite`, and the gateway service owner
-reviews and confirms `tether approve` on the gateway host. Enrollment creates
+reviews and confirms `tether approve` on the gateway host. Confirm only if the
+laptop fingerprint that `tether approve` shows matches the SHA-256 fingerprint
+that `tether invite` printed on the laptop. Enrollment creates
 the named laptop profile. Use `openshell -g NAME whoami` to verify access.
 Use `tether listen --state-dir DIR` to restart the saved listener. On the
 gateway host, use `tether addresses --state-dir DIR --address HOST:PORT` to

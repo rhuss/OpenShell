@@ -368,7 +368,11 @@ fn resolve_sandbox_name(name: Option<String>, gateway: &str, workspace: &str) ->
 // Custom root help stays hand-authored so commands can be grouped into product
 // areas without relying on clap's default subcommand listing. User-facing
 // commands remain visible so shell completion can suggest them at the root.
-const HELP_TEMPLATE: &str = "\
+// The macro inserts commands that exist only on some platforms.
+macro_rules! root_help_template {
+    ($tether:literal) => {
+        concat!(
+            "\
 {about-with-newline}
 \x1b[1mUSAGE\x1b[0m
   openshell <command> <subcommand> [flags]
@@ -387,6 +391,9 @@ const HELP_TEMPLATE: &str = "\
   gateway:     Manage gateways
   status:      Show gateway status and information
   whoami:      Show the authenticated user identity
+",
+            $tether,
+            "\
   doctor:      Diagnose gateway issues
 
 \x1b[1mADDITIONAL COMMANDS\x1b[0m
@@ -405,7 +412,16 @@ const HELP_TEMPLATE: &str = "\
 
 \x1b[1mLEARN MORE\x1b[0m
   Use `openshell <command> --help` for more information about a command.
-";
+"
+        )
+    };
+}
+
+#[cfg(unix)]
+const HELP_TEMPLATE: &str =
+    root_help_template!("  tether:      Pair this laptop with an outbound gateway\n");
+#[cfg(not(unix))]
+const HELP_TEMPLATE: &str = root_help_template!("");
 
 // Help template for subcommands (sandbox, gateway, etc.)
 const SUBCOMMAND_HELP_TEMPLATE: &str = "\
@@ -631,13 +647,6 @@ struct Cli {
 // `Sandbox` embeds `SandboxCommands`, which is intentionally large.
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Pair this laptop with an outbound gateway.
-    #[cfg(unix)]
-    Tether {
-        #[command(subcommand)]
-        command: openshell_cli::TetherCommand,
-    },
-
     // ===================================================================
     // SANDBOX COMMANDS
     // ===================================================================
@@ -771,6 +780,14 @@ enum Commands {
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
         output: OutputFormat,
+    },
+
+    /// Pair this laptop with an outbound gateway.
+    #[cfg(unix)]
+    #[command(help_template = SUBCOMMAND_HELP_TEMPLATE)]
+    Tether {
+        #[command(subcommand)]
+        command: openshell_cli::TetherCommand,
     },
 
     // ===================================================================
