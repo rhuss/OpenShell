@@ -25,6 +25,7 @@ pub struct AuthenticationBuilder<'a> {
     http_request: Option<HttpRequest>,
     correlation_uid: Option<String>,
     message: Option<String>,
+    unmapped: serde_json::Map<String, serde_json::Value>,
 }
 
 impl<'a> AuthenticationBuilder<'a> {
@@ -45,6 +46,7 @@ impl<'a> AuthenticationBuilder<'a> {
             http_request: None,
             correlation_uid: None,
             message: None,
+            unmapped: serde_json::Map::new(),
         }
     }
 
@@ -90,6 +92,13 @@ impl<'a> AuthenticationBuilder<'a> {
         self
     }
 
+    /// Add an unmapped field.
+    #[must_use]
+    pub fn unmapped(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
+        self.unmapped.insert(key.to_string(), value.into());
+        self
+    }
+
     #[must_use]
     pub fn build(self) -> OcsfEvent {
         let mut metadata = self.ctx.metadata(&["security_control", "host"]);
@@ -104,6 +113,9 @@ impl<'a> AuthenticationBuilder<'a> {
             self.severity,
             metadata,
         );
+        if !self.unmapped.is_empty() {
+            base.unmapped = Some(serde_json::Value::Object(self.unmapped));
+        }
         self.ctx
             .apply_common_fields(&mut base, self.status, self.message);
         if let Some(detail) = self.status_detail {
@@ -225,6 +237,27 @@ mod tests {
             json["metadata"]["correlation_uid"],
             "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f"
         );
+    }
+
+    #[test]
+    fn unmapped_fields_are_recorded() {
+        let ctx = test_sandbox_context();
+        let json = AuthenticationBuilder::new(
+            &ctx,
+            User::unidentified(),
+            Service::new("openshell-gateway"),
+        )
+        .auth_protocol_other("mtls")
+        .src_endpoint(Endpoint::from_name("openshell-tether"))
+        .unmapped("pairing_id", "AQID")
+        .unmapped("attempt", 2)
+        .build()
+        .to_json()
+        .unwrap();
+
+        validate_event(&json).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(json["unmapped"]["pairing_id"], "AQID");
+        assert_eq!(json["unmapped"]["attempt"], 2);
     }
 
     #[test]

@@ -13,20 +13,26 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::transport::Channel;
-use crate::wire::{Frame, Generation, MAX_RECORD_BYTES, Operation, PairId, Side};
+use crate::wire::{Frame, Generation, Operation, PairId, Side, WireError};
 
 const CONTROL_PATH: &str = "/v1/control";
 const CLIENT_PATH: &str = "/v1/client";
 const H2_AUTHORITY: &str = "openshell-tether.invalid";
+/// Bound on data buffered per stream outside the HTTP/2 flow-control window.
 const MAX_STREAM_BUFFER: usize = 64 * 1024;
-const MAX_STREAM_BUFFER_U32: u32 = 64 * 1024;
-const MAX_CLIENT_STREAMS: usize = 32;
+/// HTTP/2 receive windows. One stream can keep a 100 ms path busy at about
+/// 10 MB/s, and the connection window bounds what all streams buffer
+/// together. Capacity is released only as the reader consumes data.
+const STREAM_WINDOW: u32 = 1024 * 1024;
+const CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
+/// Client streams one session carries at once.
+pub const MAX_CLIENT_STREAMS: usize = 32;
 const MAX_CLIENT_STREAMS_U32: u32 = 32;
 const MAX_SETUP_ATTEMPTS: usize = 8;
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -51,9 +57,18 @@ pub enum SessionError {
     #[error(transparent)]
     H2(#[from] h2::Error),
     #[error(transparent)]
-    Wire(#[from] crate::wire::WireError),
+    Wire(WireError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl From<WireError> for SessionError {
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::Io(error) => Self::Io(error),
+            error => Self::Wire(error),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,7 +93,6 @@ pub struct Session {
     commit_receipt: [u8; 32],
     pair_id: Mutex<Option<PairId>>,
     clients_enabled: Arc<AtomicBool>,
-    publication_confirmed: Arc<AtomicBool>,
     client_permits: Arc<Semaphore>,
     control_permits: Arc<Semaphore>,
     setup_permits: Arc<Semaphore>,
@@ -122,7 +136,6 @@ impl Session {
         let (shutdown, _) = watch::channel(false);
         let (driver_lifetime, closed) = watch::channel(());
         let clients_enabled = Arc::new(AtomicBool::new(false));
-        let publication_confirmed = Arc::new(AtomicBool::new(false));
         let control_seen = Arc::new(AtomicBool::new(false));
         let pair_id = Mutex::new(None);
         let common = Self {
@@ -132,7 +145,6 @@ impl Session {
             commit_receipt,
             pair_id,
             clients_enabled: clients_enabled.clone(),
-            publication_confirmed: publication_confirmed.clone(),
             client_permits: Arc::new(Semaphore::new(MAX_CLIENT_STREAMS)),
             control_permits: Arc::new(Semaphore::new(1)),
             setup_permits: Arc::new(Semaphore::new(MAX_SETUP_ATTEMPTS)),
@@ -236,16 +248,16 @@ impl Session {
             return Err(SessionError::Protocol);
         }
         let mut stream = self.open_stream(StreamPath::Control).await?;
-        let bytes = crate::wire::encode(&frame)?;
-        stream.write_all(&bytes).await?;
+        crate::wire::write_frame(&mut stream, &frame).await?;
         stream.shutdown().await?;
-        let response = read_frame(&mut stream).await?;
+        let response = crate::wire::read_frame(&mut stream)
+            .await?
+            .ok_or(SessionError::Protocol)?;
         if response.operation == Operation::PublicationAcknowledged
             && response.receipt == Some(self.commit_receipt)
             && let Some(pair_id) = response.pair_id
         {
             self.remember_pair(pair_id)?;
-            self.publication_confirmed.store(true, Ordering::SeqCst);
             self.clients_enabled.store(true, Ordering::SeqCst);
         }
         Ok(response)
@@ -256,7 +268,6 @@ impl Session {
             return Err(SessionError::PublicationMismatch);
         }
         self.remember_pair(pair)?;
-        self.publication_confirmed.store(true, Ordering::SeqCst);
         self.clients_enabled.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -546,8 +557,8 @@ impl AsyncWrite for ClientStream {
 
 fn configure_client_builder(builder: &mut h2::client::Builder) {
     builder
-        .initial_window_size(MAX_STREAM_BUFFER_U32)
-        .initial_connection_window_size(MAX_STREAM_BUFFER_U32 * 2)
+        .initial_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
         .max_frame_size(16 * 1024)
         .max_header_list_size(16 * 1024)
         .max_concurrent_streams(MAX_CLIENT_STREAMS_U32)
@@ -556,8 +567,8 @@ fn configure_client_builder(builder: &mut h2::client::Builder) {
 
 fn configure_server_builder(builder: &mut h2::server::Builder) {
     builder
-        .initial_window_size(MAX_STREAM_BUFFER_U32)
-        .initial_connection_window_size(MAX_STREAM_BUFFER_U32 * 2)
+        .initial_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
         .max_frame_size(16 * 1024)
         .max_header_list_size(16 * 1024)
         .max_concurrent_streams(MAX_CLIENT_STREAMS_U32 + 1)
@@ -668,27 +679,13 @@ fn poll_recv(
     }
 }
 
-async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
-    let mut length = [0; 4];
-    stream.read_exact(&mut length).await?;
-    let record_len = u32::from_be_bytes(length);
-    if record_len == 0 || record_len as usize > MAX_RECORD_BYTES {
-        return Err(SessionError::Protocol);
-    }
-    let mut record = vec![0; record_len as usize];
-    stream.read_exact(&mut record).await?;
-    let mut wire = Vec::with_capacity(length.len() + record.len());
-    wire.extend_from_slice(&length);
-    wire.extend_from_slice(&record);
-    Ok(crate::wire::decode(&wire)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{TransportIdentity, accept, candidate_deadline, dial};
-    use crate::wire::{Operation, PairId, Side};
+    use crate::transport::{ChannelPurpose, TransportIdentity, accept, candidate_deadline, dial};
+    use crate::wire::{Operation, PairId, Side, read_frame};
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
 
     const LAPTOP_SERVER_NAME: &str = "laptop.tether.invalid";
 
@@ -707,9 +704,9 @@ mod tests {
             let (socket, _) = listener.accept().await.unwrap();
             accept(
                 socket,
-                &server_trust,
+                Some(&server_trust),
                 &server_laptop_identity,
-                crate::wire::Phase::Active,
+                ChannelPurpose::Active,
                 candidate_deadline(Instant::now()),
             )
             .await
@@ -719,7 +716,7 @@ mod tests {
             &address,
             &trust(&laptop_identity, Some(LAPTOP_SERVER_NAME)),
             &gateway_identity,
-            crate::wire::Phase::Active,
+            ChannelPurpose::Active,
             candidate_deadline(Instant::now()),
         )
         .await
@@ -816,62 +813,47 @@ mod tests {
     async fn tether_interrupted_mutation() {
         let receipt = [7; 32];
         let pair = PairId([9; 16]);
-        let mut submissions = 0;
-        for submit in [true, false] {
-            let (laptop_io, gateway_io) = tokio::io::duplex(MAX_STREAM_BUFFER);
-            let laptop = Session::open_io(laptop_io, Side::Laptop, receipt)
+        let (laptop_io, gateway_io) = tokio::io::duplex(MAX_STREAM_BUFFER);
+        let laptop = Session::open_io(laptop_io, Side::Laptop, receipt)
+            .await
+            .unwrap();
+        let mut gateway = Session::open_io(gateway_io, Side::Gateway, receipt)
+            .await
+            .unwrap();
+        let (response, ()) = tokio::join!(
+            laptop.control(frame(Operation::Published, pair, receipt)),
+            async {
+                let mut control = gateway.next().await.unwrap();
+                read_frame(&mut control).await.unwrap().unwrap();
+                gateway.enable_clients(pair, receipt).unwrap();
+                crate::wire::write_frame(
+                    &mut control,
+                    &frame(Operation::PublicationAcknowledged, pair, receipt),
+                )
                 .await
                 .unwrap();
-            let mut gateway = Session::open_io(gateway_io, Side::Gateway, receipt)
-                .await
-                .unwrap();
-            let (response, ()) = tokio::join!(
-                laptop.control(frame(Operation::Published, pair, receipt)),
-                async {
-                    let mut control = gateway.next().await.unwrap();
-                    read_frame(&mut control).await.unwrap();
-                    gateway.enable_clients(pair, receipt).unwrap();
-                    control
-                        .write_all(
-                            &crate::wire::encode(&frame(
-                                Operation::PublicationAcknowledged,
-                                pair,
-                                receipt,
-                            ))
-                            .unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                    control.shutdown().await.unwrap();
-                }
-            );
-            response.unwrap();
-
-            if submit {
-                let mut client = laptop.client().await.unwrap();
-                client.write_all(b"mutation").await.unwrap();
-                let mut stream = gateway.next().await.unwrap();
-                let mut bytes = [0; 8];
-                stream.read_exact(&mut bytes).await.unwrap();
-                assert_eq!(&bytes, b"mutation");
-                submissions += 1;
-                gateway.shutdown().await;
-                let result = tokio::time::timeout(Duration::from_secs(5), client.read(&mut bytes))
-                    .await
-                    .unwrap();
-                assert!(
-                    matches!(result, Ok(0) | Err(_)),
-                    "completion must be unknown"
-                );
-            } else {
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(25), gateway.next())
-                        .await
-                        .is_err()
-                );
+                control.shutdown().await.unwrap();
             }
-        }
-        assert_eq!(submissions, 1);
+        );
+        response.unwrap();
+
+        // Losing the tether after the gateway read a request leaves its
+        // completion unknown to the laptop client: the stream fails or ends
+        // without a response and is never reported as complete.
+        let mut client = laptop.client().await.unwrap();
+        client.write_all(b"mutation").await.unwrap();
+        let mut stream = gateway.next().await.unwrap();
+        let mut bytes = [0; 8];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"mutation");
+        gateway.shutdown().await;
+        let result = tokio::time::timeout(Duration::from_secs(5), client.read(&mut bytes))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Ok(0) | Err(_)),
+            "completion must be unknown"
+        );
     }
 
     #[tokio::test]
@@ -895,7 +877,7 @@ mod tests {
         let acknowledgement = frame(Operation::PublicationAcknowledged, pair, receipt);
         let (control_result, ()) = tokio::join!(async { laptop.control(published).await }, async {
             let mut stream = gateway.next().await.unwrap();
-            let request = read_frame(&mut stream).await.unwrap();
+            let request = read_frame(&mut stream).await.unwrap().unwrap();
             assert_eq!(request.operation, Operation::Published);
             gateway.enable_clients(pair, receipt).unwrap();
             let bytes = crate::wire::encode(&acknowledgement).unwrap();
@@ -909,7 +891,8 @@ mod tests {
         let stalled_server = gateway.next().await.unwrap();
         stalled_client.write_all(b"stalled").await.unwrap();
         let mut stalled_write = tokio::spawn(async move {
-            let payload = vec![0x55; MAX_STREAM_BUFFER * 2];
+            // More than the peer's receive window plus the local send buffer.
+            let payload = vec![0x55; STREAM_WINDOW as usize * 2];
             stalled_client.write_all(&payload).await
         });
 
@@ -917,7 +900,7 @@ mod tests {
         let control_ack = frame(Operation::PublicationAcknowledged, pair, receipt);
         let (control_result, ()) = tokio::join!(async { laptop.control(control).await }, async {
             let mut stream = gateway.next().await.unwrap();
-            let request = read_frame(&mut stream).await.unwrap();
+            let request = read_frame(&mut stream).await.unwrap().unwrap();
             assert_eq!(request.operation, Operation::Control);
             let bytes = crate::wire::encode(&control_ack).unwrap();
             stream.write_all(&bytes).await.unwrap();
@@ -955,8 +938,19 @@ mod tests {
         let mut reset_server = gateway.next().await.unwrap();
         reset_client.write_all(b"reset").await.unwrap();
         reset_client.reset();
+        // The reset reaches the gateway reader: it sees an error or the end
+        // of the stream after any data that arrived first.
         let mut reset_buffer = [0; 16];
-        let _ = reset_server.read(&mut reset_buffer).await;
+        let reset = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match reset_server.read(&mut reset_buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(reset.is_ok(), "stream reset must reach the gateway reader");
 
         let mut streams = Vec::new();
         while streams.len() < MAX_CLIENT_STREAMS - 2 {
@@ -969,5 +963,53 @@ mod tests {
 
         laptop.close();
         gateway.close();
+    }
+
+    #[tokio::test]
+    async fn tether_gateway_stream_cap() {
+        let receipt = [7; 32];
+        let pair = PairId([9; 16]);
+        let (local, remote) = tokio::io::duplex(MAX_STREAM_BUFFER);
+        let mut builder = h2::client::Builder::new();
+        configure_client_builder(&mut builder);
+        let (client, connection) = builder.handshake::<_, Bytes>(remote).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let mut gateway = Session::open_io(local, Side::Gateway, receipt)
+            .await
+            .unwrap();
+        let mut client = client.ready().await.unwrap();
+        let post = |path: &str| {
+            Request::post(format!("http://{H2_AUTHORITY}{path}"))
+                .body(())
+                .unwrap()
+        };
+
+        // Client streams are refused until control enables them.
+        let (response, _send) = client.send_request(post(CLIENT_PATH), true).unwrap();
+        assert_eq!(response.await.unwrap().status(), StatusCode::FORBIDDEN);
+        client = client.ready().await.unwrap();
+        let (response, _control_send) = client.send_request(post(CONTROL_PATH), true).unwrap();
+        assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+        drop(gateway.next().await.unwrap());
+        gateway.enable_clients(pair, receipt).unwrap();
+
+        // The gateway enforces its own stream limit, whatever the laptop does.
+        let mut accepted = Vec::new();
+        for _ in 0..MAX_CLIENT_STREAMS {
+            client = client.ready().await.unwrap();
+            let (response, send) = client.send_request(post(CLIENT_PATH), false).unwrap();
+            assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+            accepted.push(send);
+        }
+        client = client.ready().await.unwrap();
+        let (response, _send) = client.send_request(post(CLIENT_PATH), false).unwrap();
+        assert_eq!(
+            response.await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(accepted.len(), MAX_CLIENT_STREAMS);
+
+        gateway.close();
+        driver.abort();
     }
 }

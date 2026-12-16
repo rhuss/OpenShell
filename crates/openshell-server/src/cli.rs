@@ -966,7 +966,8 @@ fn assemble_server_config(
 
     // Reject invalid broker before startup; gateway state parses it later.
     crate::spiffe_broker::validate_config(&config).map_err(|error| miette::miette!("{error}"))?;
-    openshell_core::validate_tether_config(&config).map_err(|error| miette::miette!("{error}"))?;
+    openshell_core::validate_tether_state_dir(config.tether_state_dir.as_deref())
+        .map_err(|error| miette::miette!("{error}"))?;
 
     Ok(config)
 }
@@ -1557,11 +1558,7 @@ fn validate_preflight_semantics(
     file: &ConfigFile,
 ) -> Result<()> {
     let gateway = &file.openshell.gateway;
-    let mut tether_probe = openshell_core::Config::new(None);
-    tether_probe
-        .tether_state_dir
-        .clone_from(&args.tether_state_dir);
-    openshell_core::validate_tether_config(&tether_probe)
+    openshell_core::validate_tether_state_dir(args.tether_state_dir.as_deref())
         .map_err(|error| miette::miette!("{error}"))?;
     validate_grpc_rate_limit_args(
         args.grpc_rate_limit_requests,
