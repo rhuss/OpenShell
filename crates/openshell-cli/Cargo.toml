@@ -90,6 +90,8 @@ workspace = true
 nix = { workspace = true, features = ["poll"] }
 
 [dev-dependencies]
+# Tests issue tether credentials from verified requests.
+openshell-crypto = { workspace = true, features = ["csr"] }
 tokio = { workspace = true, features = ["test-util"] }
 # Tests import the example profiles from providers/ the way an operator
 # would; the feature is test-only and never reaches a release binary.

@@ -138,10 +138,7 @@ impl StagedProfile {
                 )
             })?;
         if let Some(parent) = destination.parent() {
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to sync {}", parent.display()))?;
+            sync_directory(parent)?;
         }
         Ok(self.metadata.clone())
     }
@@ -153,27 +150,47 @@ fn write_staged_profile(
     port: u16,
     material: &ClientMaterial,
 ) -> Result<()> {
+    // Every file and directory is synced before the profile is published, so
+    // a profile that survives a crash or power loss is complete.
     let mtls = directory.join("mtls");
     openshell_core::paths::create_dir_restricted(&mtls)?;
-    std::fs::write(mtls.join("ca.crt"), &material.server_ca_pem)
-        .into_diagnostic()
+    write_durable(&mtls.join("ca.crt"), material.server_ca_pem.as_bytes())
         .wrap_err("failed to stage gateway CA")?;
-    std::fs::write(mtls.join("tls.crt"), &material.client_cert_pem)
-        .into_diagnostic()
+    write_durable(&mtls.join("tls.crt"), material.client_cert_pem.as_bytes())
         .wrap_err("failed to stage gateway client certificate")?;
-    std::fs::write(mtls.join("tls.key"), &material.client_key_pem)
-        .into_diagnostic()
+    write_durable(&mtls.join("tls.key"), material.client_key_pem.as_bytes())
         .wrap_err("failed to stage gateway client key")?;
-    openshell_core::paths::set_file_owner_only(&mtls.join("tls.key"))?;
 
     let metadata = client_profile_metadata(name, port);
     let contents = serde_json::to_string_pretty(&metadata)
         .into_diagnostic()
         .wrap_err("failed to serialize staged gateway metadata")?;
-    std::fs::write(directory.join("metadata.json"), contents)
-        .into_diagnostic()
+    write_durable(&directory.join("metadata.json"), contents.as_bytes())
         .wrap_err("failed to stage gateway metadata")?;
-    Ok(())
+    sync_directory(&mtls)?;
+    sync_directory(directory)
+}
+
+/// Write a new owner-only file and sync its contents to disk.
+fn write_durable(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .into_diagnostic()?;
+    file.write_all(contents).into_diagnostic()?;
+    file.sync_all().into_diagnostic()
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to sync {}", path.display()))
 }
 
 fn client_profile_metadata(name: &str, port: u16) -> GatewayMetadata {
