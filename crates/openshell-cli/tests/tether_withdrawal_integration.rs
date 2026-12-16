@@ -57,6 +57,38 @@ async fn tether_gateway_withdrawal_while_listener_stopped() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tether_unpublished_enrollment_withdrawal() -> Result<()> {
+    // Enrollment stopped after the gateway committed and before the laptop
+    // published. The laptop owner revokes, and the listener delivers the
+    // withdrawal when the gateway dials its committed grant.
+    let mut fixture = Fixture::paired().await?;
+    fixture.stop_listener().await?;
+    fixture.stop_gateway().await?;
+    fixture.stage_committed_gateway()?;
+    let laptop = fixture.stage_committed_laptop()?;
+
+    let reply = revoke(&fixture, laptop).await?;
+    assert!(!reply.status.success());
+    let message = String::from_utf8_lossy(&reply.stderr);
+    assert!(
+        message.contains("Withdrawal pending gateway confirmation"),
+        "{message}"
+    );
+
+    fixture.start_listener().await?;
+    fixture.start_gateway().await?;
+    fixture.wait_gateway_withdrawal_delivery().await?;
+    fixture.stop_listener().await?;
+    let revoked = fixture.saved_laptop_withdrawal()?;
+    assert_eq!(
+        revoked.status,
+        openshell_tether::wire::RevocationStatus::Confirmed
+    );
+    assert!(revoked.control.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn tether_laptop_withdrawal_closes_live_endpoint() -> Result<()> {
     let fixture = Fixture::paired().await?;
     let local_address = fixture.local_address();

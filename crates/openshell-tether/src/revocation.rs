@@ -11,10 +11,6 @@ use crate::wire::{Frame, Generation, Operation, PairId, Phase, RevocationStatus,
 pub enum RevocationError {
     #[error("withdrawal does not match the saved pairing")]
     Pairing,
-    #[error(
-        "the gateway committed this enrollment; run tether invite --resume, then ask the gateway owner to run tether approve again with the same invitation, and revoke it once it is published"
-    )]
-    Committed,
     #[error("withdrawal confirmation does not match the saved decision")]
     Receipt,
     #[error("could not create the withdrawal decision")]
@@ -67,9 +63,9 @@ pub fn withdraw(store: &mut Store, id: PairId, generation: Generation) -> Result
 /// the gateway never committed is discarded the same way, and so are a
 /// committed laptop enrollment and a laptop pairing whose dedicated
 /// credential has expired, because the gateway never dials an expired
-/// pairing. Every other withdrawal keeps the transport needed to deliver it
-/// to the peer, and an unexpired committed laptop enrollment is refused
-/// because it must finish publication first.
+/// pairing. Every other withdrawal, including an unexpired committed laptop
+/// enrollment that never published, keeps the transport needed to deliver it
+/// to the peer.
 pub fn withdraw_with_receipt(
     store: &mut Store,
     id: PairId,
@@ -105,18 +101,28 @@ pub fn withdraw_with_receipt(
                 }),
             )
         }
-        Record::Enrollment(enrollment)
-            if !enrollment.committed() || enrollment.credential_expires_at_ms <= now_ms =>
-        {
+        Record::Enrollment(enrollment) => {
+            // The gateway may hold the commitment until the credential
+            // expires, so it learns of the withdrawal like a published pairing.
+            let owed = enrollment.committed() && now_ms < enrollment.credential_expires_at_ms;
             (
                 Side::Laptop,
                 enrollment.invitation_id,
                 (enrollment.publication_phase != Phase::Claimed)
                     .then_some(enrollment.issued_leaf_digest),
-                None,
+                owed.then_some(RevocationControl {
+                    peer_ca: enrollment.gateway_transport_ca,
+                    peer_leaf_digest: enrollment.gateway_transport_leaf_digest,
+                    identity: enrollment.laptop_transport_identity,
+                    commit_receipt: enrollment.commit_receipt,
+                    endpoint: RevocationEndpoint::Listen {
+                        address: enrollment.listen_address,
+                        allow_wildcard: enrollment.allow_wildcard,
+                    },
+                    credential_expires_at_ms: enrollment.credential_expires_at_ms,
+                }),
             )
         }
-        Record::Enrollment(_) => return Err(RevocationError::Committed),
         Record::ListenerState(listener) => {
             let credential_expires_at_ms =
                 openshell_crypto::pki::certificate_expiry_ms(&listener.published_leaf)
@@ -503,13 +509,25 @@ mod tests {
             store
                 .commit(Some(1), &Record::Enrollment(enrollment.clone()))
                 .unwrap();
-            let result = withdraw(&mut store, enrollment.pairing_id, 2);
+            let revoked = withdraw(&mut store, enrollment.pairing_id, 2).unwrap();
             if phase == Phase::Committed {
-                // A committed enrollment must finish publication instead.
-                assert!(matches!(result, Err(RevocationError::Committed)));
+                // The gateway may hold the commitment, so the laptop owes it
+                // the withdrawal through its saved listen address.
+                assert_eq!(revoked.status, RevocationStatus::Pending);
+                let control = revoked.control.unwrap();
+                assert_eq!(control.commit_receipt, enrollment.commit_receipt);
+                assert_eq!(control.peer_ca, enrollment.gateway_transport_ca);
+                assert_eq!(
+                    control.credential_expires_at_ms,
+                    enrollment.credential_expires_at_ms
+                );
+                assert!(matches!(
+                    control.endpoint,
+                    RevocationEndpoint::Listen { ref address, .. } if *address == enrollment.listen_address
+                ));
+                assert!(store.commit(Some(3), &invitation()).is_err());
                 continue;
             }
-            let revoked = result.unwrap();
             assert_eq!(revoked.side, Side::Laptop);
             assert_eq!(revoked.status, RevocationStatus::Confirmed);
             assert!(revoked.control.is_none());

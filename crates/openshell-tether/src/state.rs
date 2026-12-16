@@ -393,15 +393,16 @@ pub fn validate_transition(current: Option<&Record>, next: &Record) -> Result<()
         )
         | (Some(current @ Record::Grant(_)), Record::Grant(_) | Record::Revocation(_))
         | (Some(current @ Record::ListenerState(_)), Record::Revocation(_)) => continues(current),
-        // The laptop owner may discard an enrollment the gateway never
-        // committed, or one whose credential expired before the decision.
-        // Nothing usable was published, so nothing remains to deliver.
+        // The laptop owner may withdraw an enrollment. One the gateway never
+        // committed, or whose credential expired before the decision, leaves
+        // nothing to deliver; otherwise the gateway may hold the commitment
+        // and must learn of the withdrawal.
         (Some(Record::Enrollment(enrollment)), Record::Revocation(revoked)) => {
-            (!enrollment.committed()
-                || enrollment.credential_expires_at_ms <= revoked.decided_at_ms)
-                && revoked.pairing_id == enrollment.pairing_id
+            let owed = enrollment.committed()
+                && revoked.decided_at_ms < enrollment.credential_expires_at_ms;
+            revoked.pairing_id == enrollment.pairing_id
                 && revoked.side == Side::Laptop
-                && revoked.control.is_none()
+                && revoked.control.is_some() == owed
         }
         (Some(Record::Revocation(revoked)), Record::Revocation(updated)) => {
             revocation_update_allowed(revoked, updated)
@@ -608,6 +609,7 @@ mod tests {
             )
             .unwrap();
         }
+        // A committed enrollment owes the gateway its withdrawal.
         let committed = Record::Enrollment(enrollment(Phase::Committed));
         assert!(validate_transition(Some(&committed), &invitation()).is_err());
         assert!(
@@ -617,6 +619,11 @@ mod tests {
             )
             .is_err()
         );
+        validate_transition(
+            Some(&committed),
+            &Record::Revocation(revocation(Side::Laptop, true)),
+        )
+        .unwrap();
         let claimed = Record::Enrollment(enrollment(Phase::Claimed));
         assert!(
             validate_transition(

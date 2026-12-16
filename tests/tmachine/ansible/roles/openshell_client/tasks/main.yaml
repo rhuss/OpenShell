@@ -17,3 +17,6 @@
       - --local
       - --name
       - "{{ openshell_client_gateway_name | default('openshell') }}"
+  # The tether fixture turns on mTLS. Import the client bundle that the
+  # openshell_gateway role generated, since no package provisioned one.
+  environment: "{{ {'OPENSHELL_LOCAL_TLS_DIR': '/var/lib/openshell/pki'} if openshell_client_tether_fixture.stat.exists else {} }}"

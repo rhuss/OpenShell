@@ -197,10 +197,12 @@ impl GatewayWorker {
                 Operation::AddressUpdate => {
                     let mut store = self.store.lock().await;
                     match update_addresses(&mut store, &request.frame) {
-                        Ok((grant, routes_replaced)) => {
-                            if routes_replaced {
-                                self.changes.send_replace(());
-                            }
+                        Ok(grant) => {
+                            // Notify even when the saved routes already match:
+                            // a retried update may follow a commit whose
+                            // notice was lost, and a live session ignores
+                            // route-only changes.
+                            self.changes.send_replace(());
                             status_response(&request.frame, Some(&Record::Grant(grant)))
                         }
                         Err(error) => control_error(
@@ -341,7 +343,7 @@ fn approval_inputs(state: &ServerState, frame: &Frame) -> Result<ApprovalInputs>
     })
 }
 
-fn update_addresses(store: &mut Store, frame: &Frame) -> Result<(GrantRecord, bool)> {
+fn update_addresses(store: &mut Store, frame: &Frame) -> Result<GrantRecord> {
     let input: AddressUpdateRequest = control_payload(frame)?;
     let addresses = Routes::parse(&input.addresses)?.into_inner();
     let Some(Record::Grant(mut grant)) = store.read().map_err(store_error)? else {
@@ -357,8 +359,7 @@ fn update_addresses(store: &mut Store, frame: &Frame) -> Result<(GrantRecord, bo
             "tether address update does not match the current grant",
         ));
     }
-    let changed = addresses != grant.addresses;
-    if changed {
+    if addresses != grant.addresses {
         let expected = grant.generation;
         grant.generation += 1;
         grant.addresses = addresses;
@@ -366,7 +367,7 @@ fn update_addresses(store: &mut Store, frame: &Frame) -> Result<(GrantRecord, bo
             .commit(Some(expected), &Record::Grant(grant.clone()))
             .map_err(store_error)?;
     }
-    Ok((grant, changed))
+    Ok(grant)
 }
 
 fn control_payload<T: serde::de::DeserializeOwned>(frame: &Frame) -> Result<T> {

@@ -229,10 +229,9 @@ impl Listener {
                     () = &mut shutdown => break true,
                     () = session.closed() => break false,
                     Some(_) = clients.join_next(), if !clients.is_empty() => {}
-                    socket = next_connection(&self.peer.network) => {
-                        // A second candidate cannot replace a live connection.
-                        drop(socket.into_diagnostic()?);
-                    }
+                    // Local clients come before peer candidates, so a flood
+                    // of unauthenticated network connections cannot starve
+                    // them. Unaccepted peers wait in the backlog.
                     socket = next_connection(&self.local) => {
                         let mut socket = socket.into_diagnostic()?;
                         if clients.len() >= MAX_CLIENT_STREAMS {
@@ -244,6 +243,10 @@ impl Listener {
                                 let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
                             }
                         });
+                    }
+                    socket = next_connection(&self.peer.network) => {
+                        // A second candidate cannot replace a live connection.
+                        drop(socket.into_diagnostic()?);
                     }
                 }
             };

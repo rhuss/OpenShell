@@ -87,20 +87,27 @@ impl Laptop {
     }
 
     async fn session_within(&self, wait: Duration) -> Session {
-        let (socket, _) = tokio::time::timeout(wait, self.listener.accept())
-            .await
-            .expect("gateway did not reconnect")
-            .unwrap();
         let trust = PeerTrust::new(self.gateway.ca_der(), self.gateway.leaf_digest(), None);
-        let channel = accept(
-            socket,
-            Some(&trust),
-            &self.identity,
-            ChannelPurpose::Active,
-            candidate_deadline(Instant::now()),
-        )
+        let channel = tokio::time::timeout(wait, async {
+            loop {
+                let (socket, _) = self.listener.accept().await.unwrap();
+                // A worker stopped by an earlier case can leave a dial in the
+                // backlog whose handshake never completes; skip it.
+                if let Ok(channel) = accept(
+                    socket,
+                    Some(&trust),
+                    &self.identity,
+                    ChannelPurpose::Active,
+                    candidate_deadline(Instant::now()),
+                )
+                .await
+                {
+                    break channel;
+                }
+            }
+        })
         .await
-        .unwrap();
+        .expect("gateway did not reconnect");
         Session::open(channel, Side::Laptop, self.grant.commit_receipt)
             .await
             .unwrap()

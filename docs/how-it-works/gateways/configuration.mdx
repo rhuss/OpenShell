@@ -41,6 +41,11 @@ If enrollment stops before publication, run
 `openshell tether invite --resume --state-dir DIR` as the original laptop user
 with the saved enrollment state.
 
+The laptop listener always binds the `--listen` address it enrolled with. A
+laptop that moves between networks should enroll with
+`--listen 0.0.0.0:PORT --allow-wildcard`, because a listener bound to one IP
+address cannot accept the gateway once the laptop loses that address.
+
 After enrollment, use `openshell tether listen --state-dir DIR` to restart the
 saved listener. A service manager can run that same foreground command without
 a terminal or a desktop login. Give the service account ownership of the
@@ -76,9 +81,11 @@ Before the gateway commits an enrollment, revoking it discards it on the
 laptop, and a new `openshell tether invite` replaces it once its invitation
 has expired. After the gateway commits, finish the enrollment by running
 `openshell tether invite --resume --state-dir DIR` while the gateway owner runs
-`openshell tether approve` again with the same invitation, then revoke it if
-needed. Once the dedicated credential expires, a new `openshell tether invite`
-replaces an enrollment that never finished.
+`openshell tether approve` again with the same invitation. Alternatively,
+revoke it: like any laptop-side withdrawal, it then waits for the gateway to
+reconnect to `openshell tether listen --state-dir DIR`. Once the dedicated
+credential expires, a new `openshell tether invite` replaces an enrollment that
+never finished.
 On the gateway, approving a new invitation replaces a withdrawn pairing, even
 when the laptop never confirmed the withdrawal.
 

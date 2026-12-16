@@ -95,13 +95,13 @@ pub async fn gateway_status(
             }
             Err(e) => {
                 let http = http_health_check(server, tls).await;
+                let rejected = client_certificate_rejected(&e, http.as_ref().err());
                 let auth = unavailable_gateway_authentication(
                     auth_preparation_error,
-                    &e,
-                    http.as_ref().err(),
+                    rejected,
                     "gRPC health check failed",
                 );
-                status_http_fallback(http, &auth)?.map_or_else(
+                status_http_fallback(http, rejected)?.map_or_else(
                     || ("error", None, Some(e.to_string()), None, auth.clone()),
                     |http| {
                         let hs = Some(http.to_string());
@@ -122,13 +122,13 @@ pub async fn gateway_status(
         },
         Err(e) => {
             let http = http_health_check(server, tls).await;
+            let rejected = client_certificate_rejected(e.as_ref(), http.as_ref().err());
             let auth = unavailable_gateway_authentication(
                 auth_preparation_error,
-                e.as_ref(),
-                http.as_ref().err(),
+                rejected,
                 "gateway unreachable",
             );
-            status_http_fallback(http, &auth)?.map_or_else(
+            status_http_fallback(http, rejected)?.map_or_else(
                 || {
                     (
                         "disconnected",
@@ -229,29 +229,36 @@ enum GatewayAuthenticationState {
     Unverified(String),
 }
 
+/// A gateway that rejected the client certificate is reported as an
+/// authentication failure instead of failing the command. Every other HTTP
+/// probe error still fails it.
 fn status_http_fallback(
     result: Result<Option<StatusCode>>,
-    authentication: &GatewayAuthenticationState,
+    certificate_rejected: bool,
 ) -> Result<Option<StatusCode>> {
-    match (result, authentication) {
-        (Err(_), GatewayAuthenticationState::Failed(_)) => Ok(None),
-        (result, _) => result,
+    match result {
+        Err(_) if certificate_rejected => Ok(None),
+        result => result,
     }
+}
+
+fn client_certificate_rejected(
+    grpc_error: &(dyn std::error::Error + 'static),
+    http_error: Option<&miette::Report>,
+) -> bool {
+    rejected_client_certificate(grpc_error)
+        || http_error.is_some_and(|error| rejected_client_certificate(error.as_ref()))
 }
 
 fn unavailable_gateway_authentication(
     preparation_error: Option<&str>,
-    grpc_error: &(dyn std::error::Error + 'static),
-    http_error: Option<&miette::Report>,
+    certificate_rejected: bool,
     fallback: &str,
 ) -> GatewayAuthenticationState {
     if let Some(error) = preparation_error {
         return GatewayAuthenticationState::Failed(error.to_owned());
     }
-
-    if rejected_client_certificate(grpc_error)
-        || http_error.is_some_and(|error| rejected_client_certificate(error.as_ref()))
-    {
+    if certificate_rejected {
         return GatewayAuthenticationState::Failed(
             "gateway rejected the client certificate".into(),
         );
@@ -1687,25 +1694,30 @@ mod tests {
         let alert = std::io::Error::other(rustls::Error::AlertReceived(
             rustls::AlertDescription::CertificateRequired,
         ));
-        let rejected = super::unavailable_gateway_authentication(None, &alert, None, "unverified");
+        let rejected = super::client_certificate_rejected(&alert, None);
+        assert!(rejected);
         assert_eq!(
-            rejected,
+            super::unavailable_gateway_authentication(None, rejected, "unverified"),
             GatewayAuthenticationState::Failed("gateway rejected the client certificate".into())
         );
         assert!(
-            super::status_http_fallback(Err(miette::miette!("fallback")), &rejected)
+            super::status_http_fallback(Err(miette::miette!("fallback")), rejected)
                 .unwrap()
                 .is_none()
         );
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-        let unverified =
-            super::unavailable_gateway_authentication(None, &refused, None, "unverified");
+        let reachable = super::client_certificate_rejected(&refused, None);
+        assert!(!reachable);
         assert_eq!(
-            unverified,
+            super::unavailable_gateway_authentication(None, reachable, "unverified"),
             GatewayAuthenticationState::Unverified("unverified".into())
         );
-        assert!(
-            super::status_http_fallback(Err(miette::miette!("fallback")), &unverified).is_err()
+        assert!(super::status_http_fallback(Err(miette::miette!("fallback")), reachable).is_err());
+        // Missing bearer credentials fail authentication, but an unreachable
+        // gateway still fails the command.
+        assert_eq!(
+            super::unavailable_gateway_authentication(Some("no token"), reachable, "unverified"),
+            GatewayAuthenticationState::Failed("no token".into())
         );
     }
 

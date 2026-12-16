@@ -108,7 +108,8 @@ pub struct ApproveArgs {
     /// Existing user's public mTLS certificate.
     #[arg(long)]
     user_cert: PathBuf,
-    /// Public CA for the gateway's server certificate.
+    /// Public CA that signs the gateway's server certificate. The laptop
+    /// profile trusts only the first certificate in the file.
     #[arg(long)]
     server_ca: PathBuf,
     /// Approved destination. Repeat in dial order for multiple addresses.
