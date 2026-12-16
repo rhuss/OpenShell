@@ -4460,10 +4460,12 @@ name = "openshell-bootstrap"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "libc",
  "miette",
  "openshell-core",
  "openshell-crypto",
  "rcgen",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
@@ -4504,6 +4506,7 @@ dependencies = [
  "openshell-sdk",
  "openshell-server",
  "openshell-supervisor-middleware-builtins",
+ "openshell-tether",
  "openshell-tui",
  "owo-colors",
  "prost",
@@ -4631,6 +4634,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "thiserror 2.0.20",
+ "time",
  "tonic",
  "x509-parser 0.18.1",
  "zeroize",
@@ -5295,6 +5299,7 @@ dependencies = [
  "openshell-supervisor-control",
  "openshell-supervisor-middleware",
  "openshell-supervisor-middleware-builtins",
+ "openshell-tether",
  "opentelemetry",
  "opentelemetry_sdk",
  "petname",
@@ -5591,6 +5596,28 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "openshell-tether"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "h2",
+ "http 1.4.0",
+ "openshell-core",
+ "openshell-crypto",
+ "rcgen",
+ "rustix 1.1.6",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -8341,6 +8368,7 @@ version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96374855068f47402c3121c6eed88d29cb1de8f3ab27090e273e420bdabcf050"
 dependencies = [
+ "futures",
  "parking_lot 0.12.5",
 ]
 

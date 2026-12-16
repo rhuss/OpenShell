@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gateway-tether"
+description = "Features suite: use a sandbox through an outbound gateway tether"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "tether"
+path = "tests/tether.rs"
+harness = false
+
+[dependencies]
+openshell-core = { path = "../../../../crates/openshell-core" }
+openshell-testkit = { path = "../../../testkit/testkit" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "net", "process", "time"] }

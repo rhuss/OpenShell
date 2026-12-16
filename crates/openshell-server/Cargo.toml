@@ -27,6 +27,7 @@ openshell-spire = { path = "../openshell-spire" }
 openshell-supervisor-middleware = { path = "../openshell-supervisor-middleware" }
 openshell-supervisor-control = { path = "../openshell-supervisor-control" }
 openshell-supervisor-middleware-builtins = { path = "../openshell-supervisor-middleware-builtins" }
+openshell-tether = { path = "../openshell-tether" }
 
 # Kubernetes client used by ServiceAccount bootstrap authentication and the
 # `generate-certs` subcommand.

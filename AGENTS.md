@@ -52,6 +52,7 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-spiffe/` | SPIFFE identity types | Dependency-light SPIFFE ID mapping and claim parsing |
 | `crates/openshell-spire/` | SPIRE adapter | Gateway-owned SPIFFE Broker API client that issues and verifies stable sandbox JWT-SVIDs; implements the sandbox identity provider interface in `openshell-core` |
 | `crates/openshell-tui/` | Terminal UI | Ratatui-based dashboard for monitoring |
+| `crates/openshell-tether/` | Gateway tether | Private outbound tether protocol, state, transport, and bounded stream primitives |
 | `crates/openshell-driver-launch/` | Driver launch protocol | `DriverLaunch` `GetLaunchInfo`/`Configure` service and the `Deferred` wrapper for launched compute drivers |
 | `crates/openshell-driver-sdk/` | Launched-driver SDK | Stdin table reader, start-up exit codes, staged network-trust loader, telemetry and admission conversion, and gateway context |
 | `crates/openshell-driver-kubernetes-secrets/` | Kubernetes Secrets credential driver | In-process `CredentialDriver` backend for OpenShell-managed K8s Secret storage |
@@ -256,3 +257,18 @@ When behavior, commands, or development workflows change, review the related age
 - Never commit secrets, API keys, or credentials. If a file looks like it contains secrets (`.env`, `credentials.json`, etc.), do not stage it.
 - Do not run destructive operations (force push, hard reset, database drops) without explicit human confirmation.
 - Scope changes to the issue at hand. Do not make unrelated changes in the same branch.
+
+<!-- >>> spex managed Codex guidance >>>
+This block is managed from .specify/spex.json. Keep project guidance outside it.
+-->
+
+## Spex workflow in Codex
+
+Invoke Spex skills with `$`, for example `$speckit-specify`, `$speckit-plan`,
+`$speckit-tasks`, and `$speckit-implement`. Do not print `/...` examples for
+Codex skills. Use `$speckit-spex-help` for the current command list.
+
+When a Spex skill needs a choice, present a short numbered list inline and wait
+for the answer. Use Codex subagents only when the user requests parallel work.
+
+<!-- <<< spex managed Codex guidance <<< -->

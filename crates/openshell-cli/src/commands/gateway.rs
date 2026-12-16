@@ -94,15 +94,14 @@ pub async fn gateway_status(
                 ("connected", Some(health.version), None, None, auth)
             }
             Err(e) => {
-                let auth = auth_preparation_error.map_or_else(
-                    || {
-                        GatewayAuthenticationState::Unverified(
-                            "gRPC health check failed".to_string(),
-                        )
-                    },
-                    |err| GatewayAuthenticationState::Failed(err.to_string()),
+                let http = http_health_check(server, tls).await;
+                let auth = unavailable_gateway_authentication(
+                    auth_preparation_error,
+                    &e,
+                    http.as_ref().err(),
+                    "gRPC health check failed",
                 );
-                http_health_check(server, tls).await?.map_or_else(
+                status_http_fallback(http, &auth)?.map_or_else(
                     || ("error", None, Some(e.to_string()), None, auth.clone()),
                     |http| {
                         let hs = Some(http.to_string());
@@ -122,11 +121,14 @@ pub async fn gateway_status(
             }
         },
         Err(e) => {
-            let auth = auth_preparation_error.map_or_else(
-                || GatewayAuthenticationState::Unverified("gateway unreachable".to_string()),
-                |err| GatewayAuthenticationState::Failed(err.to_string()),
+            let http = http_health_check(server, tls).await;
+            let auth = unavailable_gateway_authentication(
+                auth_preparation_error,
+                e.as_ref(),
+                http.as_ref().err(),
+                "gateway unreachable",
             );
-            http_health_check(server, tls).await?.map_or_else(
+            status_http_fallback(http, &auth)?.map_or_else(
                 || {
                     (
                         "disconnected",
@@ -225,6 +227,65 @@ enum GatewayAuthenticationState {
     NotRequired(&'static str),
     Failed(String),
     Unverified(String),
+}
+
+fn status_http_fallback(
+    result: Result<Option<StatusCode>>,
+    authentication: &GatewayAuthenticationState,
+) -> Result<Option<StatusCode>> {
+    match (result, authentication) {
+        (Err(_), GatewayAuthenticationState::Failed(_)) => Ok(None),
+        (result, _) => result,
+    }
+}
+
+fn unavailable_gateway_authentication(
+    preparation_error: Option<&str>,
+    grpc_error: &(dyn std::error::Error + 'static),
+    http_error: Option<&miette::Report>,
+    fallback: &str,
+) -> GatewayAuthenticationState {
+    if let Some(error) = preparation_error {
+        return GatewayAuthenticationState::Failed(error.to_owned());
+    }
+
+    if rejected_client_certificate(grpc_error)
+        || http_error.is_some_and(|error| rejected_client_certificate(error.as_ref()))
+    {
+        return GatewayAuthenticationState::Failed(
+            "gateway rejected the client certificate".into(),
+        );
+    }
+    GatewayAuthenticationState::Unverified(fallback.into())
+}
+
+fn rejected_client_certificate(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        use rustls::AlertDescription as Alert;
+        if matches!(
+            error.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::AlertReceived(
+                Alert::BadCertificate
+                    | Alert::CertificateRequired
+                    | Alert::CertificateExpired
+                    | Alert::CertificateRevoked
+                    | Alert::CertificateUnknown
+                    | Alert::UnsupportedCertificate
+                    | Alert::UnknownCA
+            ))
+        ) {
+            return true;
+        }
+        let source = error.downcast_ref::<std::io::Error>().map_or_else(
+            || error.source(),
+            |io| {
+                io.get_ref()
+                    .map(|inner| -> &dyn std::error::Error { inner })
+            },
+        );
+        let Some(source) = source else { return false };
+        error = source;
+    }
 }
 
 fn gateway_authentication_state(
@@ -1619,6 +1680,33 @@ mod tests {
         let state = gateway_authentication_state(Ok(()), &tls, "https://gateway.example.com");
 
         assert_eq!(state, GatewayAuthenticationState::Authenticated("OIDC"));
+    }
+
+    #[test]
+    fn gateway_status_reports_tls_client_rejection() {
+        let alert = std::io::Error::other(rustls::Error::AlertReceived(
+            rustls::AlertDescription::CertificateRequired,
+        ));
+        let rejected = super::unavailable_gateway_authentication(None, &alert, None, "unverified");
+        assert_eq!(
+            rejected,
+            GatewayAuthenticationState::Failed("gateway rejected the client certificate".into())
+        );
+        assert!(
+            super::status_http_fallback(Err(miette::miette!("fallback")), &rejected)
+                .unwrap()
+                .is_none()
+        );
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let unverified =
+            super::unavailable_gateway_authentication(None, &refused, None, "unverified");
+        assert_eq!(
+            unverified,
+            GatewayAuthenticationState::Unverified("unverified".into())
+        );
+        assert!(
+            super::status_http_fallback(Err(miette::miette!("fallback")), &unverified).is_err()
+        );
     }
 
     #[test]

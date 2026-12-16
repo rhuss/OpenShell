@@ -3348,7 +3348,7 @@ async fn bridge_forward_tcp_stream<S>(
 
     let sandbox_id_in = sandbox_id.to_string();
     let channel_id_in = channel_id.to_string();
-    tokio::spawn(async move {
+    let inbound_task = tokio::spawn(async move {
         loop {
             match inbound.message().await {
                 Ok(Some(frame)) => {
@@ -3380,7 +3380,14 @@ async fn bridge_forward_tcp_stream<S>(
 
     let mut buf = vec![0u8; TCP_FORWARD_CHUNK_SIZE];
     loop {
-        match tokio::io::AsyncReadExt::read(&mut relay_read, &mut buf).await {
+        let read = tokio::select! {
+            () = tx.closed() => {
+                inbound_task.abort();
+                break;
+            }
+            read = tokio::io::AsyncReadExt::read(&mut relay_read, &mut buf) => read,
+        };
+        match read {
             Ok(0) => break,
             Ok(n) => {
                 let frame = TcpForwardFrame {
@@ -3389,6 +3396,7 @@ async fn bridge_forward_tcp_stream<S>(
                     )),
                 };
                 if tx.send(Ok(frame)).await.is_err() {
+                    inbound_task.abort();
                     break;
                 }
             }

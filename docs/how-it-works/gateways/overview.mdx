@@ -78,6 +78,12 @@ openshell gateway login production
 
 For direct mTLS endpoints, place the CLI client certificate bundle in the gateway credential directory described in [Gateway Authentication](/how-it-works/gateways/authentication), then register or select that gateway name.
 
+For a gateway that can reach your laptop over the network, an outbound tether
+gives the laptop a named mTLS gateway on a stable loopback port. The gateway
+initiates the connection using addresses approved by its service owner. See
+[Gateway Tether State](/how-it-works/gateways/configuration#gateway-tether-state)
+for enrollment and listener startup.
+
 ## Manage Multiple Gateways
 
 One gateway is always the active gateway. All CLI commands target it by default. `gateway add` sets the new gateway as active.
@@ -161,6 +167,9 @@ Remove a local CLI registration without stopping the gateway service:
 ```shell
 openshell gateway remove production
 ```
+
+Removing a tether profile deletes the laptop's registration. To withdraw its
+access, run `openshell tether revoke --state-dir DIR` as the pairing owner.
 
 ## Troubleshoot
 
