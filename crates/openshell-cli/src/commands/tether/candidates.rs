@@ -5,16 +5,19 @@
 //! Anyone who can reach a listen address can connect to it. Each accepted
 //! connection becomes a candidate that must start its TLS handshake within
 //! [`CLIENT_HELLO_WAIT`] and then pass caller-defined verification within
-//! its own deadline. Candidates are verified concurrently. A source address
-//! keeps at most [`MAX_PENDING_PER_SOURCE`] candidates, and accepting a
+//! its own deadline. Candidates are verified concurrently. Accepting a
 //! candidate beyond [`MAX_PENDING_CANDIDATES`] drops the oldest candidate of
 //! the source with the most, so idle, stalled or newly opened connections
-//! from one host cannot evict the paired peer's handshake.
+//! from one source cannot evict the paired peer's handshake. A source is an
+//! IPv4 address or an IPv6 /64 prefix. A host that shares the paired peer's
+//! source, or that connects from more sources than the table holds, can
+//! still evict it by opening connections faster than its handshake
+//! completes.
 
 use std::collections::VecDeque;
 use std::future::{Future, Ready, ready};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -29,9 +32,6 @@ use tokio::time::Instant;
 
 /// Candidates verified at once.
 pub(super) const MAX_PENDING_CANDIDATES: usize = 16;
-
-/// Candidates verified at once from one source address.
-pub(super) const MAX_PENDING_PER_SOURCE: usize = 4;
 
 /// Time a new connection has to send the first bytes of its TLS handshake.
 pub(super) const CLIENT_HELLO_WAIT: Duration = Duration::from_secs(2);
@@ -95,14 +95,13 @@ where
     fn push(&mut self, socket: TcpStream) {
         // A connection that already failed has no source to account it to.
         if let Ok(peer) = socket.peer_addr() {
-            self.push_from(socket, peer.ip().to_canonical());
+            self.push_from(socket, peer.ip());
         }
     }
 
-    fn push_from(&mut self, socket: TcpStream, source: IpAddr) {
-        let evicted = if self.pending_from(source) >= MAX_PENDING_PER_SOURCE {
-            Some(source)
-        } else if self.order.len() >= MAX_PENDING_CANDIDATES {
+    fn push_from(&mut self, socket: TcpStream, address: IpAddr) {
+        let source = source_of(address);
+        let evicted = if self.order.len() >= MAX_PENDING_CANDIDATES {
             self.busiest_source()
         } else {
             None
@@ -142,6 +141,18 @@ where
             }
         }
         busiest.map(|(source, _)| source)
+    }
+}
+
+/// The source a candidate from `address` is accounted to: an IPv4 address,
+/// or the /64 prefix of an IPv6 address, since one host commonly holds a
+/// whole /64.
+fn source_of(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(address) => IpAddr::V6(Ipv6Addr::from_bits(
+            address.to_bits() & !u128::from(u64::MAX),
+        )),
+        address @ IpAddr::V4(_) => address,
     }
 }
 
@@ -246,19 +257,22 @@ mod tests {
     use std::net::Ipv4Addr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn tether_connection_flood_does_not_evict_gateway() {
+    /// Push the gateway's candidate from `gateway_source`, then push up to
+    /// `flood_total` idle connections from `flood_source(n)` while the
+    /// gateway's handshake takes 200 ms. Returns whether the gateway was
+    /// verified.
+    async fn gateway_survives(
+        gateway_source: IpAddr,
+        flood_source: impl Fn(u16) -> IpAddr + Send + Sync,
+        flood_total: u16,
+    ) -> bool {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         // Every test connection comes from 127.0.0.1, and macOS assigns no
-        // other loopback address. The flood therefore arrives through a
-        // second listener and is pushed with injected source addresses,
-        // while the gateway's candidate is accepted with its real one.
+        // other loopback address, so candidates are pushed with injected
+        // source addresses.
         let flood_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let flood_address = flood_listener.local_addr().unwrap();
-        let flood_sources: Vec<IpAddr> = (1..=4)
-            .map(|host| IpAddr::V4(Ipv4Addr::new(192, 0, 2, host)))
-            .collect();
         let mut candidates = Candidates::new(&listener, |mut socket: TcpStream| async move {
             client_hello(&socket).await?;
             let mut greeting = [0; 8];
@@ -278,15 +292,23 @@ mod tests {
             let _ = socket.write_all(b"way!").await;
             socket
         });
+        let (server, _) = listener.accept().await.unwrap();
+        candidates.push_from(server, gateway_source);
+
         let mut flood = VecDeque::new();
+        let mut pushed = 0;
         let verified = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                for source in flood_sources.iter().cycle().take(MAX_PENDING_CANDIDATES) {
+                for _ in 0..MAX_PENDING_CANDIDATES {
+                    if pushed == flood_total {
+                        break;
+                    }
                     let client = connect_tcp_nodelay_best_effort(flood_address)
                         .await
                         .unwrap();
                     let (server, _) = flood_listener.accept().await.unwrap();
-                    candidates.push_from(server, *source);
+                    candidates.push_from(server, flood_source(pushed));
+                    pushed += 1;
                     // Keep every pending flood connection open.
                     flood.push_back(client);
                     if flood.len() > 2 * MAX_PENDING_CANDIDATES {
@@ -300,10 +322,36 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect("the connection flood evicted the gateway's candidate");
-        assert_eq!(&verified, b"gateway!");
+        .await;
         drop(gateway.await.unwrap());
+        verified.is_ok_and(|greeting| &greeting == b"gateway!")
+    }
+
+    #[tokio::test]
+    async fn tether_connection_flood_does_not_evict_gateway() {
+        let gateway = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // A flood from a few addresses.
+        let few = |n: u16| IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1 + u8::try_from(n % 4).unwrap()));
+        assert!(gateway_survives(gateway, few, u16::MAX).await);
+        // A new address for every connection, all in one IPv6 /64.
+        let prefix = |n: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, n, 1));
+        assert!(gateway_survives(gateway, prefix, u16::MAX).await);
+        // Connections from the gateway's own source cost it nothing while
+        // the table has room.
+        let shared = |_: u16| gateway;
+        let room = u16::try_from(MAX_PENDING_CANDIDATES - 1).unwrap();
+        assert!(gateway_survives(gateway, shared, room).await);
+    }
+
+    #[test]
+    fn tether_candidate_sources() {
+        let v6 = |segments: [u16; 8]| IpAddr::V6(Ipv6Addr::from(segments));
+        assert_eq!(
+            source_of(v6([0x2001, 0xdb8, 1, 2, 3, 4, 5, 6])),
+            v6([0x2001, 0xdb8, 1, 2, 0, 0, 0, 0])
+        );
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 7).to_ipv6_mapped());
+        assert_eq!(source_of(mapped), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)));
     }
 
     #[test]

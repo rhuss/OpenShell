@@ -12,7 +12,7 @@ pub enum RevocationError {
     #[error("withdrawal does not match the saved pairing")]
     Pairing,
     #[error(
-        "the gateway committed this enrollment; finish it with tether invite --resume, then revoke it if needed"
+        "the gateway committed this enrollment; run tether invite --resume, then ask the gateway owner to run tether approve again with the same invitation, and revoke it once it is published"
     )]
     Committed,
     #[error("withdrawal confirmation does not match the saved decision")]
