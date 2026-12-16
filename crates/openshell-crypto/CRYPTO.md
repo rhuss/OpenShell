@@ -120,7 +120,8 @@ TLS/X.509/JWT, AWS SigV4, OAuth PKCE, database protocols, archive handling,
 artifact/content hashing, and implementation-to-implementation dependencies.
 
 The `x509-parser` wrapper on `aws-lc-rs` covers PKCS#10 signature verification
-inside `openshell-crypto::pki::verify_request`. The parser owns the ASN.1 and
+inside `openshell-crypto::pki::verify_request`, which the optional `csr` feature
+provides. The parser owns the ASN.1 and
 signature-verification glue; failures propagate without backend fallback and do
 not expose private key material. Keep this exception tied to CSR verification
 and remove it if the facade gains a backend-owned CSR verifier.

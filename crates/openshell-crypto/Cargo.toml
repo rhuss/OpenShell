@@ -17,6 +17,10 @@ default = ["aws-lc"]
 aws-lc = ["dep:aws-lc-rs", "rustls/aws_lc_rs", "rcgen/aws_lc_rs", "jsonwebtoken/aws_lc_rs", "tonic?/tls-aws-lc", "kube?/aws-lc-rs", "sqlx?/tls-rustls-aws-lc-rs"]
 # Makes OpenSsl available for explicit context selection; does not change defaults.
 openssl = ["dep:openssl", "dep:rustls-openssl", "dep:jsonwebtoken-openssl", "dep:zeroize"]
+# PKCS#10 verification for tether enrollment (`pki::verify_request`). It
+# verifies signatures through x509-parser's AWS-LC support, so backend-free and
+# OpenSSL-only builds leave it out.
+csr = ["rcgen/x509-parser", "x509-parser/verify-aws"]
 tls-tonic = ["dep:tonic"]
 tls-kube = ["dep:kube", "dep:k8s-openapi"]
 tls-sqlx = ["dep:sqlx"]
@@ -34,10 +38,10 @@ rustls-openssl = { version = "=0.4.1", default-features = false, features = ["tl
 jsonwebtoken-openssl = { version = "=1.0.0", optional = true }
 zeroize = { workspace = true, optional = true }
 rustls = { workspace = true }
-rcgen = { workspace = true, features = ["x509-parser"] }
+rcgen = { workspace = true }
 jsonwebtoken = { workspace = true }
 pem = "3"
-x509-parser = { version = "0.18.1", default-features = false, features = ["verify-aws"] }
+x509-parser = { version = "0.18.1", default-features = false }
 serde = { workspace = true }
 thiserror = { workspace = true }
 time = { version = "0.3", default-features = false }

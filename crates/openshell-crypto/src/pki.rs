@@ -231,6 +231,7 @@ pub fn create_request(key: &KeyPair) -> Result<Vec<u8>, CryptoError> {
 }
 
 /// Parse and verify a CSR, rejecting requested certificate privileges.
+#[cfg(feature = "csr")]
 pub fn verify_request(der: &[u8]) -> Result<VerifiedKey, CryptoError> {
     const MAX_REQUEST_BYTES: usize = 65_536;
     if der.is_empty() || der.len() > MAX_REQUEST_BYTES {
@@ -469,6 +470,7 @@ fn prepare_params(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "csr")]
     fn request_with(
         configure: impl FnOnce(&mut rcgen::CertificateParams),
         key: &KeyPair,
@@ -478,6 +480,7 @@ mod tests {
         params.serialize_request(key).unwrap().der().to_vec()
     }
 
+    #[cfg(feature = "csr")]
     #[test]
     fn tether_proof_and_usage() {
         let key = generate_keypair().unwrap();
