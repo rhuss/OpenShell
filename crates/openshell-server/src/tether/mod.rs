@@ -13,7 +13,7 @@ use openshell_core::{Error, Result};
 use openshell_tether::control::{
     AddressUpdateRequest, ApprovalPreview, ApproveRequest, Control, revoke_stopped, status_response,
 };
-use openshell_tether::diagnostics::{FailureLog, utc_now_ms};
+use openshell_tether::diagnostics::{FailureLog, utc_now_ms, wait_until_ms};
 use openshell_tether::enrollment::read_invitation;
 use openshell_tether::retry::{AttemptOutcome, Retry};
 use openshell_tether::revocation::{abandon_delivery, confirm, withdraw_with_receipt};
@@ -71,20 +71,6 @@ fn now_ms() -> Result<i64> {
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopping| *stopping).await;
-}
-
-async fn wait_for_expiry(expires_at_ms: i64) {
-    loop {
-        let Some(now) = utc_now_ms() else {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            continue;
-        };
-        let remaining = expires_at_ms.saturating_sub(now);
-        if remaining <= 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(remaining.min(30_000).cast_unsigned())).await;
-    }
 }
 
 /// State shared by the owner control socket and the outbound worker.
@@ -512,7 +498,7 @@ impl GatewayWorker {
     ) -> Result<()> {
         let pair = grant.pairing_id;
         let mut failed_address: Option<String> = None;
-        let expiry = wait_for_expiry(grant.expires_at_ms);
+        let expiry = wait_until_ms(grant.expires_at_ms);
         tokio::pin!(expiry);
         loop {
             let (address, delay, route) = dialer.next();
@@ -726,7 +712,7 @@ impl GatewayWorker {
             return Ok(());
         };
         let pair = revoked.pairing_id;
-        let expiry = wait_for_expiry(control.credential_expires_at_ms);
+        let expiry = wait_until_ms(control.credential_expires_at_ms);
         tokio::pin!(expiry);
         let (target, routes) = match DeliveryTarget::new(control) {
             Ok(target) => target,
@@ -881,7 +867,7 @@ impl GatewayWorker {
         let mut control_open = true;
         // The publication on the first control stream is already answered.
         let monitor = self.serve_peer_control(&grant, control, true);
-        let expiry = wait_for_expiry(grant.expires_at_ms);
+        let expiry = wait_until_ms(grant.expires_at_ms);
         tokio::pin!(monitor, expiry);
         let result = loop {
             tokio::select! {

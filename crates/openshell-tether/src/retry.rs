@@ -23,7 +23,6 @@ pub const MAX_SHORT_SESSION_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub enum AttemptOutcome {
-    Connected,
     Failed(FailureKind),
     Disconnected,
     /// An activated session ended after `lasted`. Activation proves the
@@ -61,7 +60,6 @@ impl Retry {
     }
 
     /// Record the previous outcome and return the selected address and wait.
-    /// On connection, retain the successful address and clear retry state.
     pub fn next(&mut self, outcome: AttemptOutcome) -> (String, Duration) {
         let mut delay = Duration::ZERO;
         let interrupted = self
@@ -70,10 +68,6 @@ impl Retry {
             .as_ref()
             .map(|_| FailureKind::Interrupted);
         self.snapshot.last_error = match outcome {
-            AttemptOutcome::Connected => {
-                self.failed_rounds = 0;
-                None
-            }
             AttemptOutcome::Disconnected => {
                 self.index = 0;
                 interrupted
@@ -99,13 +93,10 @@ impl Retry {
         };
         let address = self.routes.addresses()[self.index].clone();
         self.snapshot.selected_address = Some(address.clone());
-        self.snapshot.next_attempt_at = match outcome {
-            AttemptOutcome::Connected => None,
-            _ => SystemTime::now()
-                .checked_add(delay)
-                .and_then(|next| next.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .and_then(|next| i64::try_from(next.as_millis()).ok()),
-        };
+        self.snapshot.next_attempt_at = SystemTime::now()
+            .checked_add(delay)
+            .and_then(|next| next.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .and_then(|next| i64::try_from(next.as_millis()).ok());
         (address, delay)
     }
 
@@ -172,8 +163,13 @@ mod tests {
             assert!(delay <= Duration::from_millis((nominal * 1200).min(120_000)));
         }
 
-        retry.next(AttemptOutcome::Connected);
-        assert_eq!(retry.snapshot().last_error, None);
+        // A healthy session resets the connection backoff.
+        assert_eq!(
+            retry.next(AttemptOutcome::Ended {
+                lasted: HEALTHY_SESSION
+            }),
+            (first.into(), Duration::ZERO)
+        );
         assert_eq!(
             retry.next(AttemptOutcome::Disconnected),
             (first.into(), Duration::ZERO)

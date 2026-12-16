@@ -74,8 +74,11 @@ the approved user remain valid.
 
 Before the gateway commits an enrollment, revoking it discards it on the
 laptop, and a new `openshell tether invite` replaces it once its invitation
-has expired. After the gateway commits, finish the enrollment with
-`openshell tether invite --resume --state-dir DIR`, then revoke it if needed.
+has expired. After the gateway commits, finish the enrollment by running
+`openshell tether invite --resume --state-dir DIR` while the gateway owner runs
+`openshell tether approve` again with the same invitation, then revoke it if
+needed. Once the dedicated credential expires, a new `openshell tether invite`
+replaces an enrollment that never finished.
 On the gateway, approving a new invitation replaces a withdrawn pairing, even
 when the laptop never confirmed the withdrawal.
 
