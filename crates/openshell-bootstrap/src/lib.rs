@@ -10,6 +10,11 @@ pub mod mtls;
 mod paths;
 pub mod pki;
 
+#[cfg(unix)]
+pub use crate::metadata::{
+    ClientMaterial, ProfileReservation, StagedProfile, load_client_material,
+    reserve_client_profile, stage_client_profile, stage_reserved_client_profile,
+};
 pub use crate::metadata::{
     GatewayMetadata, GatewayMetadataSource, ListedGateway, clear_active_gateway,
     clear_last_sandbox_if_matches, extract_host_from_ssh_destination, gateway_metadata_source,
