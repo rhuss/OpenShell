@@ -8,6 +8,8 @@ use crate::paths::{
 use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_core::paths::ensure_parent_dir_restricted;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Gateway metadata stored for CLI endpoint resolution and authentication.
@@ -203,6 +205,292 @@ pub fn store_gateway_metadata(name: &str, metadata: &GatewayMetadata) -> Result<
     std::fs::write(&path, contents)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to write metadata to {}", path.display()))?;
+    Ok(())
+}
+
+/// Dedicated client material for one tether-published gateway profile.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct ClientMaterial {
+    /// Public CA that authenticates the gateway's loopback server.
+    pub server_ca_pem: String,
+    /// Dedicated client certificate chain.
+    pub client_cert_pem: String,
+    /// Private key matching `client_cert_pem`.
+    pub client_key_pem: String,
+}
+
+/// A complete profile waiting to be atomically published.
+#[cfg(unix)]
+pub struct StagedProfile {
+    metadata: GatewayMetadata,
+    staging_path: PathBuf,
+    _lock: File,
+}
+
+/// A reserved gateway profile name held across enrollment.
+#[cfg(unix)]
+pub struct ProfileReservation {
+    name: String,
+    lock: File,
+}
+
+#[cfg(unix)]
+impl Drop for StagedProfile {
+    fn drop(&mut self) {
+        if self.staging_path.exists() {
+            let _ = std::fs::remove_dir_all(&self.staging_path);
+        }
+    }
+}
+
+/// Stage a complete per-user gateway profile without publishing it.
+///
+/// The name is reserved against both existing user and system profiles while
+/// the returned handle is alive. Publication never changes the active gateway
+/// and never reads credentials from an installed package profile.
+#[cfg(unix)]
+pub fn stage_client_profile(
+    name: &str,
+    port: u16,
+    material: &ClientMaterial,
+) -> Result<StagedProfile> {
+    let reservation = reserve_client_profile(name)?;
+    stage_reserved_client_profile(reservation, port, material)
+}
+
+/// Reserve a profile name before an invitation is exported.
+///
+/// The reservation checks both user and system namespaces and holds the
+/// profile lock until the returned value is consumed by staging or dropped.
+#[cfg(unix)]
+pub fn reserve_client_profile(name: &str) -> Result<ProfileReservation> {
+    validated_gateway_name(name)?;
+    let lock = acquire_profile_lock(name)?;
+    if user_gateway_dir(name)?.exists() || system_gateway_dir(name)?.exists() {
+        return Err(miette::miette!(
+            "gateway profile '{name}' already exists in the user or system registry"
+        ));
+    }
+    Ok(ProfileReservation {
+        name: name.to_string(),
+        lock,
+    })
+}
+
+/// Stage material for an already reserved profile name.
+#[cfg(unix)]
+pub fn stage_reserved_client_profile(
+    reservation: ProfileReservation,
+    port: u16,
+    material: &ClientMaterial,
+) -> Result<StagedProfile> {
+    if port == 0 {
+        return Err(miette::miette!("gateway profile port must not be zero"));
+    }
+    validate_client_material(material)?;
+    let name = reservation.name;
+    if user_gateway_dir(&name)?.exists() || system_gateway_dir(&name)?.exists() {
+        return Err(miette::miette!(
+            "gateway profile '{name}' already exists in the user or system registry"
+        ));
+    }
+
+    let staging_parent = user_gateways_dir()?.join(".staging");
+    openshell_core::paths::create_dir_restricted(&staging_parent)?;
+    let staged = tempfile::Builder::new()
+        .prefix(&format!("{name}-"))
+        .tempdir_in(&staging_parent)
+        .into_diagnostic()
+        .wrap_err("failed to create gateway profile staging directory")?
+        .keep();
+    if let Err(error) = write_staged_profile(&staged, &name, port, material) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(error);
+    }
+
+    let metadata = client_profile_metadata(&name, port);
+    Ok(StagedProfile {
+        metadata,
+        staging_path: staged,
+        _lock: reservation.lock,
+    })
+}
+
+/// Load the dedicated mTLS material for a published user profile.
+#[cfg(unix)]
+pub fn load_client_material(name: &str) -> Result<ClientMaterial> {
+    let directory = user_gateway_dir(name)?;
+    let read = |file: &str| {
+        std::fs::read_to_string(directory.join(file))
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read gateway profile file {file}"))
+    };
+    Ok(ClientMaterial {
+        server_ca_pem: read("mtls/ca.crt")?,
+        client_cert_pem: read("mtls/tls.crt")?,
+        client_key_pem: read("mtls/tls.key")?,
+    })
+}
+
+#[cfg(unix)]
+impl StagedProfile {
+    /// Protected key path inside the staged profile.
+    #[must_use]
+    pub fn client_key_path(&self) -> PathBuf {
+        self.staging_path.join("mtls/tls.key")
+    }
+
+    /// Atomically publish the staged profile with no-replace semantics.
+    pub fn publish(self) -> Result<GatewayMetadata> {
+        let destination = user_gateway_dir(&self.metadata.name)?;
+        if let Some(parent) = destination.parent() {
+            openshell_core::paths::create_dir_restricted(parent)?;
+        }
+        rename_noreplace(&self.staging_path, &destination)
+            .into_diagnostic()
+            .wrap_err_with(|| {
+                format!(
+                    "failed to publish gateway profile '{}' without replacing an existing entry",
+                    self.metadata.name
+                )
+            })?;
+        if let Some(parent) = destination.parent() {
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to sync {}", parent.display()))?;
+        }
+        Ok(self.metadata.clone())
+    }
+}
+
+#[cfg(unix)]
+fn write_staged_profile(
+    directory: &Path,
+    name: &str,
+    port: u16,
+    material: &ClientMaterial,
+) -> Result<()> {
+    let mtls = directory.join("mtls");
+    openshell_core::paths::create_dir_restricted(&mtls)?;
+    std::fs::write(mtls.join("ca.crt"), &material.server_ca_pem)
+        .into_diagnostic()
+        .wrap_err("failed to stage gateway CA")?;
+    std::fs::write(mtls.join("tls.crt"), &material.client_cert_pem)
+        .into_diagnostic()
+        .wrap_err("failed to stage gateway client certificate")?;
+    std::fs::write(mtls.join("tls.key"), &material.client_key_pem)
+        .into_diagnostic()
+        .wrap_err("failed to stage gateway client key")?;
+    openshell_core::paths::set_file_owner_only(&mtls.join("tls.key"))?;
+
+    let metadata = client_profile_metadata(name, port);
+    let contents = serde_json::to_string_pretty(&metadata)
+        .into_diagnostic()
+        .wrap_err("failed to serialize staged gateway metadata")?;
+    std::fs::write(directory.join("metadata.json"), contents)
+        .into_diagnostic()
+        .wrap_err("failed to stage gateway metadata")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn client_profile_metadata(name: &str, port: u16) -> GatewayMetadata {
+    GatewayMetadata {
+        name: name.to_string(),
+        gateway_endpoint: format!("https://127.0.0.1:{port}"),
+        is_remote: false,
+        gateway_port: port,
+        auth_mode: Some("mtls".to_string()),
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+fn acquire_profile_lock(name: &str) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock_directory = user_gateways_dir()?.join(".locks");
+    openshell_core::paths::create_dir_restricted(&lock_directory)?;
+    let path = lock_directory.join(format!("{name}.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to open gateway profile lock {}", path.display()))?;
+    openshell_core::paths::set_file_owner_only(&path)?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("gateway profile '{name}' is already being registered"))?;
+    Ok(lock)
+}
+
+#[cfg(unix)]
+fn validate_client_material(material: &ClientMaterial) -> Result<()> {
+    use openshell_crypto::pki::{KeyPair, certificate_der_from_pem, certificate_matches_key};
+
+    certificate_der_from_pem(&material.server_ca_pem)
+        .into_diagnostic()
+        .wrap_err("failed to parse gateway CA PEM")?;
+    let client_der = certificate_der_from_pem(&material.client_cert_pem)
+        .into_diagnostic()
+        .wrap_err("failed to parse gateway client certificate PEM")?;
+    let key = KeyPair::from_pem(&material.client_key_pem)
+        .into_diagnostic()
+        .wrap_err("failed to load gateway client key")?;
+    if !certificate_matches_key(&client_der, &key)
+        .into_diagnostic()
+        .wrap_err("failed to parse gateway client certificate")?
+    {
+        return Err(miette::miette!(
+            "gateway client certificate does not match its private key"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // Both supported Unix service platforms expose an atomic no-replace rename.
+    #[cfg(target_os = "macos")]
+    let result =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+    {
+        if destination.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "destination profile already exists",
+            ));
+        }
+        std::fs::rename(source, destination)?;
+        return Ok(());
+    }
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    if result == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -620,6 +908,87 @@ mod tests {
                     PathBuf::from(std::env::var_os(crate::paths::SYSTEM_GATEWAY_DIR_ENV).unwrap());
                 f(&user, &system);
             });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tether_profile_collision() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+
+        with_tmp_xdg_and_system(user.path(), system.path(), |user, system| {
+            use std::os::unix::fs::PermissionsExt;
+
+            let bundle = crate::pki::generate_pki(&[]).unwrap();
+            let material = ClientMaterial {
+                server_ca_pem: bundle.ca_cert_pem.clone(),
+                client_cert_pem: bundle.client_cert_pem.clone(),
+                client_key_pem: bundle.client_key_pem.clone(),
+            };
+
+            assert!(stage_client_profile("../escape", 17671, &material).is_err());
+            assert!(stage_client_profile("zero-port", 0, &material).is_err());
+
+            let other_bundle = crate::pki::generate_pki(&[]).unwrap();
+            let mismatched = ClientMaterial {
+                server_ca_pem: bundle.ca_cert_pem.clone(),
+                client_cert_pem: bundle.client_cert_pem,
+                client_key_pem: other_bundle.client_key_pem,
+            };
+            assert!(stage_client_profile("key-mismatch", 17671, &mismatched).is_err());
+
+            write_system_metadata(&system.join("gateways"), "system-gw", "https://system");
+            assert!(stage_client_profile("system-gw", 17671, &material).is_err());
+
+            let reservation = reserve_client_profile("reserved-demo").unwrap();
+            assert!(stage_client_profile("reserved-demo", 17671, &material).is_err());
+            let reserved = stage_reserved_client_profile(reservation, 17671, &material).unwrap();
+            drop(reserved);
+
+            store_gateway_metadata("user-gw", &GatewayMetadata::default()).unwrap();
+            assert!(stage_client_profile("user-gw", 17671, &material).is_err());
+
+            save_active_gateway("existing").unwrap();
+            let first = stage_client_profile("tether-demo", 17671, &material).unwrap();
+            assert!(stage_client_profile("tether-demo", 17671, &material).is_err());
+            drop(first);
+            assert!(!user.join("openshell/gateways/tether-demo").exists());
+
+            let staged = stage_client_profile("tether-demo", 17671, &material).unwrap();
+            let published = staged.publish().unwrap();
+            assert_eq!(published.name, "tether-demo");
+            assert_eq!(published.gateway_endpoint, "https://127.0.0.1:17671");
+            assert_eq!(published.auth_mode.as_deref(), Some("mtls"));
+            assert_eq!(load_active_gateway().as_deref(), Some("existing"));
+
+            let profile = user.join("openshell/gateways/tether-demo");
+            assert_eq!(
+                std::fs::read_to_string(profile.join("mtls/ca.crt")).unwrap(),
+                material.server_ca_pem
+            );
+            assert_eq!(
+                std::fs::read_to_string(profile.join("mtls/tls.crt")).unwrap(),
+                material.client_cert_pem
+            );
+            assert_eq!(
+                std::fs::read_to_string(profile.join("mtls/tls.key")).unwrap(),
+                material.client_key_pem
+            );
+            let mode = std::fs::metadata(profile.join("mtls/tls.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let matching = list_gateways()
+                .unwrap()
+                .into_iter()
+                .filter(|metadata| metadata.name == "tether-demo")
+                .count();
+            assert_eq!(matching, 1);
+            assert!(stage_client_profile("tether-demo", 17671, &material).is_err());
+        });
     }
 
     /// Write a `<gateways-dir>/<name>/metadata.json` file for the given endpoint.

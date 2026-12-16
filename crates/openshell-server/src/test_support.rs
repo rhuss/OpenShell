@@ -734,3 +734,175 @@ impl ComputeDriver for FakeComputeDriver {
         Ok(Response::new(DeleteWorkspaceResponse {}))
     }
 }
+
+/// Real gateway tether ingress with a disposable, in-memory sandbox and a fake
+/// supervisor at the relay boundary. It opens no direct gateway TCP listener.
+#[cfg(unix)]
+pub struct TetherGateway {
+    sessions: Arc<SupervisorSessionRegistry>,
+    supervisor: tokio::sync::mpsc::Receiver<openshell_core::proto::GatewayMessage>,
+    worker: JoinHandle<openshell_core::Result<()>>,
+    state: Arc<ServerState>,
+}
+
+#[cfg(unix)]
+impl TetherGateway {
+    /// Read the structured audit record from the current tracing event.
+    pub fn current_audit_event() -> Option<serde_json::Value> {
+        openshell_ocsf::tracing_layers::clone_current_event()?
+            .to_json()
+            .ok()
+    }
+
+    /// Persist the real publication decision without returning its acknowledgement.
+    pub fn confirm_publication(
+        store: &mut openshell_tether::Store,
+        frame: &openshell_tether::Frame,
+    ) -> anyhow::Result<()> {
+        crate::tether::enroll::confirm_publication(store, frame)?;
+        Ok(())
+    }
+
+    pub async fn start(
+        config: Config,
+        sandbox: openshell_core::proto::Sandbox,
+    ) -> anyhow::Result<Self> {
+        use openshell_core::metadata::ObjectId;
+
+        let path = config
+            .tether_state_dir
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing tether state directory"))?;
+        let tether_store = openshell_tether::Store::open(path)?;
+        let tls = config
+            .tls
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing test gateway TLS"))?;
+        let acceptor = crate::TlsAcceptor::from_files(
+            &tls.cert_path,
+            &tls.key_path,
+            tls.client_ca_path.as_deref(),
+            tls.require_client_auth,
+            None,
+            None,
+            Vec::new(),
+        )?;
+        let store = Arc::new(Store::connect("sqlite::memory:?cache=shared").await?);
+        crate::ensure_default_workspace(&store).await?;
+        store.put_scoped_message(&sandbox, "").await?;
+        let (sender, supervisor) = tokio::sync::mpsc::channel(8);
+        let sessions = Arc::new(SupervisorSessionRegistry::new());
+        sessions.register(
+            sandbox.object_id().to_string(),
+            "fixture-supervisor".into(),
+            sender,
+            tokio::sync::oneshot::channel().0,
+        );
+        let compute = new_test_runtime(store.clone()).await;
+        let state = Arc::new(ServerState::new(
+            config,
+            store,
+            compute,
+            SandboxIndex::new(),
+            SandboxWatchBus::new(),
+            TracingLogBus::new(),
+            sessions.clone(),
+            None,
+        ));
+        state.tls_acceptor.store(Some(Arc::new(acceptor)));
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let tether_state = state.clone();
+        let worker = tokio::spawn(async move {
+            let _shutdown = shutdown;
+            crate::tether::run_gateway(tether_state, tether_store, rx).await
+        });
+        Ok(Self {
+            sessions,
+            supervisor,
+            worker,
+            state,
+        })
+    }
+
+    /// Bind an independent loopback endpoint with the ordinary gateway trust.
+    pub async fn bind_direct(
+        &self,
+    ) -> anyhow::Result<(
+        std::net::SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        JoinHandle<()>,
+    )> {
+        let listener =
+            crate::gateway_listener::bind_gateway_listener("127.0.0.1:0".parse()?).await?;
+        let address = listener.address;
+        let server = crate::multiplex::MultiplexService::new(self.state.clone());
+        let tls = self
+            .state
+            .tls_acceptor
+            .load_full()
+            .map(|acceptor| (*acceptor).clone());
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(crate::serve_gateway_listener(
+            listener,
+            server,
+            tls,
+            false,
+            shutdown_rx,
+        ));
+        Ok((address, shutdown, worker))
+    }
+
+    /// Change the ordinary workspace membership used by the test gateway.
+    pub async fn set_workspace_user(&self, user: &str, granted: bool) -> anyhow::Result<()> {
+        use crate::persistence::ObjectType as _;
+        use openshell_core::proto::{WorkspaceMember, WorkspaceRole, datamodel::v1::ObjectMeta};
+
+        if granted {
+            self.state
+                .store
+                .put_scoped_message(
+                    &WorkspaceMember {
+                        metadata: Some(ObjectMeta {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: user.to_owned(),
+                            workspace: "default".into(),
+                            ..Default::default()
+                        }),
+                        principal_subject: user.to_owned(),
+                        role: WorkspaceRole::User.into(),
+                    },
+                    "",
+                )
+                .await?;
+        } else {
+            self.state
+                .store
+                .delete_by_name(WorkspaceMember::object_type(), "default", user)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Take the next relay as the test sandbox's supervisor.
+    pub async fn next_relay(
+        &mut self,
+    ) -> Option<(openshell_core::proto::RelayOpen, tokio::io::DuplexStream)> {
+        use openshell_core::proto::gateway_message::Payload;
+
+        while let Some(message) = self.supervisor.recv().await {
+            if let Some(Payload::RelayOpen(open)) = message.payload
+                && let Ok(relay) = self.sessions.claim_relay(&open.channel_id, None)
+            {
+                return Some((open, relay.stream));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TetherGateway {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}

@@ -119,6 +119,14 @@ The other wrappers in `deny.toml` cover dependency-owned operations: SSH,
 TLS/X.509/JWT, AWS SigV4, OAuth PKCE, database protocols, archive handling,
 artifact/content hashing, and implementation-to-implementation dependencies.
 
+The `x509-parser` wrapper on `aws-lc-rs` covers PKCS#10 signature verification
+inside `openshell-crypto::pki::verify_request`. The parser owns the ASN.1 and
+signature-verification glue; failures propagate without backend fallback and do
+not expose private key material. Keep this exception tied to CSR verification
+and remove it if the facade gains a backend-owned CSR verifier.
+The laptop verifies the issued tether client certificate with the configured
+Rustls provider through the crypto facade.
+
 RSA 0.10's `hmac` dependency implements HMAC-SHA256 fallback derivation for
 PKCS#1 v1.5 implicit rejection, mitigating timing attacks. The `rsa` wrapper
 allows this dependency-owned operation outside `openshell-crypto` backend dispatch.

@@ -21,6 +21,54 @@ for setting `gatewayConfig` and chart-owned Kubernetes resources.
 
 `database_url` is env-only. The loader rejects it when it appears in the file. When `OPENSHELL_DB_URL` is unset, the gateway stores its SQLite database under `$XDG_STATE_HOME/openshell/gateway/openshell.db`.
 
+## Gateway Tether State
+
+Outbound gateway tethering is disabled unless `state_dir` is set in
+`[openshell.gateway.tether]`. The same setting can be supplied with
+`--tether-state-dir` or `OPENSHELL_TETHER_STATE_DIR`; those process overrides
+win over the TOML value. The path must be absolute and, on Unix, must already
+be an owner-only directory with mode `0700`. Configuration preflight validates
+the directory without creating it or opening a tether socket.
+
+On Linux or macOS, run `openshell tether invite` on the laptop, then run
+`openshell tether approve` on the gateway host as the gateway service owner.
+Approval requires an existing mTLS user certificate and displays the selected
+user, effective scope, laptop fingerprint, and routes for confirmation.
+Enrollment creates a named laptop profile and starts the foreground listener.
+If enrollment stops before publication, run
+`openshell tether invite --resume --state-dir DIR` as the original laptop user
+with the saved enrollment state.
+
+After enrollment, use `openshell tether listen --state-dir DIR` to restart the
+saved listener. A service manager can run that same foreground command without
+a terminal or a desktop login. Give the service account ownership of the
+listener state directory and capture stderr. Keep the registered client
+profile under the enrolling user's account.
+
+On the gateway host, use
+`openshell tether addresses --state-dir DIR --address HOST:PORT` to replace
+the dial list. Repeat `--address` in the desired order. The gateway keeps
+its current connection while it is healthy and uses the new list on reconnect.
+Run `openshell tether status --state-dir DIR -o json` as the service owner on
+either host to inspect the pairing and connection. The gateway reports its
+latest failure and next attempt while retrying. Run `openshell -g NAME status`
+from the laptop user profile to check gateway authentication separately.
+If the listener is stopped, check its service log for bind or state errors.
+If the gateway reports a verification failure, check the selected address
+against the approved laptop. A connected tether with failed user authentication
+points to the client's credentials or the gateway's current trust.
+
+Run `openshell tether revoke --state-dir DIR` as the service owner on either
+host to withdraw the pairing, even if the laptop profile has been removed.
+Gateway-side revocation immediately withdraws the dedicated credential. A
+laptop-side withdrawal closes local access immediately and reports pending
+confirmation until the gateway reconnects. Run the same command again to
+check completion. Other credentials for the approved user remain valid.
+
+The gateway revalidates the approved user certificate against its current
+client trust. Renewing the certificate with the same subject and public key
+preserves the pairing. A new user key requires a new approval.
+
 On-disk SQLite databases run in WAL mode with `synchronous=FULL`: the gateway keeps `openshell.db-wal` and `openshell.db-shm` next to the database file, the file must live on a local filesystem, and a backup must use `sqlite3 openshell.db ".backup <copy>"` rather than copying `openshell.db` on its own. Every acknowledged write, including SSH session revocations, survives a power loss. The one exception is SSH session issuance, which skips the per-commit sync; a power loss can drop a just-issued session token, and the client must request a new one.
 
 ### Trusted runtime image overrides

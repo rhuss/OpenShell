@@ -13,6 +13,7 @@ use openshell_ocsf::{
     HttpRequest, KeyValue, ResourceDetails, Service, SeverityId, StatusId, Url, User, UserTypeId,
     ocsf_emit,
 };
+use openshell_tether::wire::PairId;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -37,6 +38,8 @@ pub enum ConnectionSource {
     Peer(SocketAddr),
     /// A connection carried over the WebSocket tunnel endpoint.
     EdgeTunnel,
+    /// A gateway client stream carried by an authenticated outbound tether.
+    Tether(PairId),
 }
 
 impl ConnectionSource {
@@ -44,6 +47,7 @@ impl ConnectionSource {
         match self {
             Self::Peer(addr) => Endpoint::from_ip(addr.ip().to_canonical(), addr.port()),
             Self::EdgeTunnel => Endpoint::from_name("edge-tunnel"),
+            Self::Tether(_) => Endpoint::from_name("openshell-tether"),
         }
     }
 }
@@ -69,6 +73,74 @@ impl RequestOrigin {
 }
 
 use super::authenticator::{AuthFailureReason, AuthMechanism, AuthRejection, bearer_credential};
+
+#[cfg(unix)]
+pub enum TetherEvent<'a> {
+    Enrolled,
+    Connected,
+    Disconnected,
+    Expired,
+    Revoked,
+    ClientCertificateRejected,
+    Retry {
+        address: &'a str,
+        failure: openshell_tether::FailureKind,
+        next_attempt_at: Option<i64>,
+    },
+}
+
+#[cfg(unix)]
+pub fn tether_event(pair: PairId, event: TetherEvent<'_>) {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use openshell_ocsf::{ConfigStateChangeBuilder, StateId};
+    use std::fmt::Write as _;
+
+    let (action, state) = match event {
+        TetherEvent::Enrolled => ("tether_enrolled", StateId::Enabled),
+        TetherEvent::Connected => ("tether_connected", StateId::Enabled),
+        TetherEvent::Disconnected => ("tether_disconnected", StateId::Disabled),
+        TetherEvent::Expired => ("tether_expired", StateId::Disabled),
+        TetherEvent::Revoked => ("tether_revoked", StateId::Disabled),
+        TetherEvent::ClientCertificateRejected => {
+            ("tether_client_certificate_rejected", StateId::Enabled)
+        }
+        TetherEvent::Retry { .. } => ("tether_candidate_failed", StateId::Disabled),
+    };
+    let context = crate::gateway_ocsf::context("", "");
+    let pair = BASE64_STANDARD.encode(pair.0);
+    let mut builder = ConfigStateChangeBuilder::new(&context)
+        .state(state, action)
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .unmapped("pairing_id", pair.clone());
+    let mut message = format!("{action} for pairing {pair}");
+    if matches!(event, TetherEvent::ClientCertificateRejected) {
+        builder = builder
+            .severity(SeverityId::Medium)
+            .status(StatusId::Failure);
+    }
+
+    if let TetherEvent::Retry {
+        address,
+        failure,
+        next_attempt_at,
+    } = event
+    {
+        builder = builder
+            .severity(SeverityId::Low)
+            .status(StatusId::Failure)
+            .unmapped("destination", address.to_owned())
+            .unmapped("failure", failure.as_str());
+        let _ = write!(message, " at {address} ({})", failure.as_str());
+        if let Some(next) =
+            next_attempt_at.and_then(|time| jiff::Timestamp::from_millisecond(time).ok())
+        {
+            builder = builder.unmapped("next_attempt_at", next.to_string());
+            let _ = write!(message, ". Next attempt at {next}");
+        }
+    }
+    ocsf_emit!(builder.message(message).build());
+}
 
 fn severity(reason: AuthFailureReason) -> SeverityId {
     match reason {
