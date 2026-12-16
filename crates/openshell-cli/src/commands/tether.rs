@@ -2,13 +2,10 @@
 
 //! Local commands for the direct gateway tether.
 
-#[cfg(unix)]
+mod candidates;
+mod command;
 pub mod enroll;
-#[cfg(unix)]
 pub mod listener;
-#[cfg(unix)]
 mod status;
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-pub use unix::{TetherCommand, run_tether};
+
+pub use command::{TetherCommand, run_tether};

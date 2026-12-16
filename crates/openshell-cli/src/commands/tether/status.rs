@@ -37,7 +37,7 @@ pub(super) async fn inspect(dir: &Path) -> Result<Frame> {
     };
     let reply = tokio::time::timeout(
         Duration::from_secs(3),
-        super::unix::owner_request(dir, command),
+        super::command::owner_request(dir, command),
     )
     .await
     .into_diagnostic()
@@ -46,6 +46,18 @@ pub(super) async fn inspect(dir: &Path) -> Result<Frame> {
         return Err(miette!("invalid tether status response"));
     }
     Ok(reply)
+}
+
+/// Format a transport leaf digest the way every tether prompt shows it.
+pub(super) fn fingerprint(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 pub(super) fn render(frame: &Frame, output: TetherStatusOutput) -> Result<String> {
@@ -63,6 +75,9 @@ pub(super) fn render(frame: &Frame, output: TetherStatusOutput) -> Result<String
             let time = jiff::Timestamp::from_millisecond(stamp).into_diagnostic()?;
             fields[field] = Value::String(time.to_string());
         }
+    }
+    if let Some(peer) = &status.peer_fingerprint {
+        fields["peer_fingerprint"] = Value::String(fingerprint(peer));
     }
     if matches!(output, TetherStatusOutput::Json) {
         return serde_json::to_string_pretty(&fields).into_diagnostic();
@@ -113,9 +128,15 @@ pub(super) fn render(frame: &Frame, output: TetherStatusOutput) -> Result<String
                 "Resume with openshell tether invite --resume --state-dir DIR."
             }
             Phase::Incomplete => "Finish publication from the laptop enrollment session.",
+            Phase::Expired if status.pairing_id.is_some() => {
+                "Revoke the expired pairing with openshell tether revoke --state-dir DIR, then enroll again."
+            }
             Phase::Expired | Phase::Revoked => "Enroll again to establish a new pairing.",
+            Phase::RevocationPending if status.side == openshell_tether::Side::Laptop => {
+                "Keep openshell tether listen --state-dir DIR running until the gateway confirms. After the expiry time, openshell tether invite can enroll again."
+            }
             Phase::RevocationPending => {
-                "Keep control available for confirmation or revoke directly on the gateway."
+                "The gateway retries delivery until the laptop confirms or the expiry time passes."
             }
             Phase::Connected => {
                 "Check user authentication separately with openshell -g NAME status."
@@ -161,10 +182,7 @@ impl ListenerDiagnostics {
         observed.last_error = Some(failure);
         if observed.failures.should_emit(failure, Instant::now()) {
             let pair = pair.map_or_else(|| "unknown".into(), |pair| BASE64_STANDARD.encode(pair.0));
-            eprintln!(
-                "Tether listener failure {} for pairing {pair}.",
-                failure.as_str()
-            );
+            eprintln!("Tether listener failure {failure} for pairing {pair}.");
         }
     }
 
@@ -192,5 +210,54 @@ impl ListenerDiagnostics {
             _ => Phase::Waiting,
         };
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openshell_tether::Status;
+    use openshell_tether::wire::RevocationStatus;
+
+    #[test]
+    fn tether_fingerprint_is_hex_in_every_output() {
+        let digest = [0xab; 32];
+        let frame = Frame {
+            version: 1,
+            operation: Operation::StatusResponse,
+            pair_id: None,
+            enrollment_id: None,
+            generation: None,
+            receipt: None,
+            status: Some(Status {
+                side: openshell_tether::Side::Laptop,
+                state: Phase::Stopped,
+                pairing_id: None,
+                peer_fingerprint: Some(digest),
+                subject: None,
+                expires_at: None,
+                local_endpoint: None,
+                selected_address: None,
+                active_streams: None,
+                last_connected_at: None,
+                last_error: None,
+                next_attempt_at: None,
+                revocation: RevocationStatus::None,
+            }),
+            data: None,
+            failure: None,
+            message: None,
+        };
+        let json: Value =
+            serde_json::from_str(&render(&frame, TetherStatusOutput::Json).unwrap()).unwrap();
+        assert_eq!(json["peer_fingerprint"], fingerprint(&digest));
+        assert!(
+            render(&frame, TetherStatusOutput::Table)
+                .unwrap()
+                .contains(&format!(
+                    "Peer SHA-256 fingerprint  {}",
+                    fingerprint(&digest)
+                ))
+        );
     }
 }

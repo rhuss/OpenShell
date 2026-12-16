@@ -257,8 +257,10 @@ impl Fixture {
 
     pub async fn interrupt_publication(&self, after_commit: bool) -> Result<()> {
         use openshell_tether::session::Session;
-        use openshell_tether::transport::{PeerTrust, TransportIdentity, candidate_deadline, dial};
-        use openshell_tether::wire::{Operation, Phase, Side};
+        use openshell_tether::transport::{
+            ChannelPurpose, PeerTrust, TransportIdentity, candidate_deadline, dial,
+        };
+        use openshell_tether::wire::{Operation, Side};
 
         let grant = self.saved_grant()?;
         let identity = TransportIdentity::from_parts(
@@ -276,7 +278,7 @@ impl Fixture {
                 &self.network.to_string(),
                 &trust,
                 &identity,
-                Phase::Active,
+                ChannelPurpose::Active,
                 deadline,
             )
             .await
@@ -390,8 +392,10 @@ impl Fixture {
     pub async fn lose_gateway_withdrawal_confirmation(&self) -> Result<()> {
         use openshell_tether::revocation::withdraw_with_receipt;
         use openshell_tether::session::Session;
-        use openshell_tether::transport::{PeerTrust, TransportIdentity, candidate_deadline, dial};
-        use openshell_tether::wire::{Operation, Phase, Side};
+        use openshell_tether::transport::{
+            ChannelPurpose, PeerTrust, TransportIdentity, candidate_deadline, dial,
+        };
+        use openshell_tether::wire::{Operation, Side};
         use openshell_tether::{Record, Store};
 
         let mut store = Store::open(&self.gateway_state)?;
@@ -412,7 +416,7 @@ impl Fixture {
             &self.network.to_string(),
             &trust,
             &identity,
-            Phase::Active,
+            ChannelPurpose::Active,
             deadline,
         )
         .await?;

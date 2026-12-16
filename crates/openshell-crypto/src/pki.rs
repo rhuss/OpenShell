@@ -6,88 +6,12 @@
 mod issuer;
 pub use issuer::issuer_from_der;
 
-/// Decode the first certificate block in a PEM bundle.
-pub fn certificate_der_from_pem(input: &str) -> Result<Vec<u8>, rcgen::Error> {
-    let certificate = pem::parse(input).map_err(|_| rcgen::Error::CouldNotParseCertificate)?;
-    if certificate.tag() != "CERTIFICATE" {
-        return Err(rcgen::Error::CouldNotParseCertificate);
-    }
-    Ok(certificate.into_contents())
-}
-
-/// Read the not-after timestamp of a DER certificate for display.
-pub fn certificate_expiry_ms(der: &[u8]) -> Option<i64> {
-    let (rest, certificate) = x509_parser::parse_x509_certificate(der).ok()?;
-    if !rest.is_empty() {
-        return None;
-    }
-    certificate
-        .validity()
-        .not_after
-        .timestamp()
-        .checked_mul(1000)
-}
-
-/// Compare the certificate's public key with a backend-owned key.
-pub fn certificate_matches_key(der: &[u8], key: &KeyPair) -> Result<bool, rcgen::Error> {
-    let (rest, certificate) = x509_parser::parse_x509_certificate(der)
-        .map_err(|_| rcgen::Error::CouldNotParseCertificate)?;
-    if !rest.is_empty() {
-        return Err(rcgen::Error::CouldNotParseCertificate);
-    }
-    Ok(certificate.public_key().subject_public_key.data == key.public_key_raw())
-}
-
-/// Verify a dedicated client leaf using the configured TLS provider.
-pub fn verify_dedicated_client_certificate(
-    leaf_der: &[u8],
-    issuer_der: &[u8],
-    key: &KeyPair,
-    subject: &str,
-) -> Result<(), crate::CryptoError> {
-    use crate::CryptoError;
-    use rustls::pki_types::{CertificateDer, UnixTime};
-    use rustls::server::WebPkiClientVerifier;
-
-    let (rest, leaf) =
-        x509_parser::parse_x509_certificate(leaf_der).map_err(|_| CryptoError::Authentication)?;
-    let usage = leaf.key_usage().map_err(|_| CryptoError::Authentication)?;
-    let eku = leaf
-        .extended_key_usage()
-        .map_err(|_| CryptoError::Authentication)?;
-    let mut names = leaf.subject().iter_common_name();
-    if !rest.is_empty()
-        || leaf.is_ca()
-        || !usage
-            .is_some_and(|usage| usage.value.digital_signature() && !usage.value.key_cert_sign())
-        || !eku.is_some_and(|eku| eku.value.client_auth && !eku.value.server_auth && !eku.value.any)
-        || leaf.public_key().subject_public_key.data != key.public_key_raw()
-        || subject.is_empty()
-        || names.next().and_then(|name| name.as_str().ok()) != Some(subject)
-        || names.next().is_some()
-    {
-        return Err(CryptoError::Authentication);
-    }
-
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(issuer_der))
-        .map_err(|_| CryptoError::Authentication)?;
-    let verifier = WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        crate::tls::configuration_provider(),
-    )
-    .build()
-    .map_err(|_| CryptoError::Operation)?;
-    verifier
-        .verify_client_cert(&CertificateDer::from(leaf_der), &[], UnixTime::now())
-        .map_err(|_| CryptoError::Authentication)?;
-    Ok(())
-}
-
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
+use x509_parser::certificate::X509Certificate;
+
+use crate::CryptoError;
 
 /// Backend-owned signing key.
 ///
@@ -272,6 +196,9 @@ pub fn generate_simple_self_signed(
     Ok(CertifiedKey { cert, key_pair })
 }
 
+/// Longest lifetime of a dedicated tether client certificate.
+pub const MAX_CLIENT_VALIDITY_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
 /// A verified CSR public key. The associated private key never crosses the facade.
 #[derive(Clone, Debug)]
 pub struct VerifiedKey {
@@ -296,25 +223,28 @@ pub struct ClientChain {
 }
 
 /// Create a proof-of-possession PKCS#10 request with no requested privileges.
-pub fn create_request(key: &KeyPair) -> Result<Vec<u8>, rcgen::Error> {
-    let request = rcgen::CertificateParams::default().serialize_request(key)?;
+pub fn create_request(key: &KeyPair) -> Result<Vec<u8>, CryptoError> {
+    let request = rcgen::CertificateParams::default()
+        .serialize_request(key)
+        .map_err(|_| CryptoError::Operation)?;
     Ok(request.der().as_ref().to_vec())
 }
 
 /// Parse and verify a CSR, rejecting requested certificate privileges.
-pub fn verify_request(der: &[u8]) -> Result<VerifiedKey, rcgen::Error> {
+pub fn verify_request(der: &[u8]) -> Result<VerifiedKey, CryptoError> {
     const MAX_REQUEST_BYTES: usize = 65_536;
     if der.is_empty() || der.len() > MAX_REQUEST_BYTES {
-        return Err(rcgen::Error::CouldNotParseCertificationRequest);
+        return Err(CryptoError::Certificate);
     }
     let request = rustls::pki_types::CertificateSigningRequestDer::from(der.to_vec());
-    let parsed = rcgen::CertificateSigningRequestParams::from_der(&request)?;
+    let parsed = rcgen::CertificateSigningRequestParams::from_der(&request)
+        .map_err(|_| CryptoError::Certificate)?;
     if parsed.params.is_ca != rcgen::IsCa::NoCa
         || !parsed.params.key_usages.is_empty()
         || !parsed.params.extended_key_usages.is_empty()
         || !parsed.params.subject_alt_names.is_empty()
     {
-        return Err(rcgen::Error::UnsupportedExtension);
+        return Err(CryptoError::Certificate);
     }
     Ok(VerifiedKey {
         public_key: parsed.public_key,
@@ -323,23 +253,24 @@ pub fn verify_request(der: &[u8]) -> Result<VerifiedKey, rcgen::Error> {
 
 /// Issue a client-only certificate from a fresh one-use issuer.
 ///
-/// The issuer private key is dropped when this function returns. Only the public
-/// issuer and leaf certificates are exposed to the caller.
+/// The validity ends at `expires_at_ms`, capped at [`MAX_CLIENT_VALIDITY_MS`]
+/// from now. The issuer private key is dropped when this function returns.
+/// Only the public issuer and leaf certificates are exposed to the caller.
 pub fn issue_client(
     key: &VerifiedKey,
     subject: &str,
     expires_at_ms: i64,
-) -> Result<ClientChain, rcgen::Error> {
-    const MAX_VALIDITY_MS: i64 = 90 * 24 * 60 * 60 * 1000;
-    let now_ms = system_time_ms().ok_or(rcgen::Error::Time)?;
-    let expires_at_ms = expires_at_ms.min(now_ms.saturating_add(MAX_VALIDITY_MS));
+) -> Result<ClientChain, CryptoError> {
+    let operation = |_: rcgen::Error| CryptoError::Operation;
+    let now_ms = system_time_ms().ok_or(CryptoError::Operation)?;
+    let expires_at_ms = expires_at_ms.min(now_ms.saturating_add(MAX_CLIENT_VALIDITY_MS));
     if expires_at_ms <= now_ms {
-        return Err(rcgen::Error::Time);
+        return Err(CryptoError::Operation);
     }
-    let not_before = offset_time(now_ms.saturating_sub(300_000))?;
-    let not_after = offset_time(expires_at_ms)?;
+    let not_before = offset_time(now_ms.saturating_sub(300_000)).map_err(operation)?;
+    let not_after = offset_time(expires_at_ms).map_err(operation)?;
 
-    let issuer_key = generate_keypair()?;
+    let issuer_key = generate_keypair().map_err(operation)?;
     let mut issuer_params = rcgen::CertificateParams::default();
     issuer_params
         .distinguished_name
@@ -351,7 +282,7 @@ pub fn issue_client(
     ];
     issuer_params.not_before = not_before;
     issuer_params.not_after = not_after;
-    let issuer = self_signed(issuer_params, &issuer_key)?;
+    let issuer = self_signed(issuer_params, &issuer_key).map_err(operation)?;
 
     let mut leaf_params = rcgen::CertificateParams::default();
     leaf_params
@@ -362,7 +293,7 @@ pub fn issue_client(
     leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
     leaf_params.not_before = not_before;
     leaf_params.not_after = not_after;
-    let leaf = signed_by(leaf_params, &key.public_key, &issuer, &issuer_key)?;
+    let leaf = signed_by(leaf_params, &key.public_key, &issuer, &issuer_key).map_err(operation)?;
 
     Ok(ClientChain {
         issuer_der: issuer.der().as_ref().to_vec(),
@@ -370,10 +301,78 @@ pub fn issue_client(
     })
 }
 
+/// Decode the first certificate block in a PEM bundle.
+pub fn certificate_der_from_pem(input: &str) -> Result<Vec<u8>, CryptoError> {
+    let certificate = pem::parse(input).map_err(|_| CryptoError::Certificate)?;
+    if certificate.tag() != "CERTIFICATE" {
+        return Err(CryptoError::Certificate);
+    }
+    Ok(certificate.into_contents())
+}
+
+/// Read the not-after timestamp of a DER certificate.
+pub fn certificate_expiry_ms(der: &[u8]) -> Option<i64> {
+    parse_certificate(der)
+        .ok()?
+        .validity()
+        .not_after
+        .timestamp()
+        .checked_mul(1000)
+}
+
+/// Compare the certificate's public key with a backend-owned key.
+pub fn certificate_matches_key(der: &[u8], key: &KeyPair) -> Result<bool, CryptoError> {
+    let certificate = parse_certificate(der)?;
+    Ok(certificate.public_key().subject_public_key.data == key.public_key_raw())
+}
+
+/// Check the dedicated tether client leaf profile: an end-entity
+/// certificate for digital signatures, extended key usage limited to client
+/// authentication, and exactly one common name equal to `subject`.
+///
+/// This checks the certificate's own content only. Callers bind it to a key,
+/// issuer, or pinned digest separately.
+pub fn check_dedicated_client_leaf(leaf_der: &[u8], subject: &str) -> Result<(), CryptoError> {
+    parse_dedicated_client_leaf(leaf_der, subject).map(|_| ())
+}
+
+/// Verify a dedicated client leaf for `key`, issued by `issuer_der`, using the
+/// configured TLS provider.
+pub fn verify_dedicated_client_certificate(
+    leaf_der: &[u8],
+    issuer_der: &[u8],
+    key: &KeyPair,
+    subject: &str,
+) -> Result<(), CryptoError> {
+    use rustls::pki_types::{CertificateDer, UnixTime};
+    use rustls::server::WebPkiClientVerifier;
+
+    let leaf = parse_dedicated_client_leaf(leaf_der, subject)?;
+    if leaf.public_key().subject_public_key.data != key.public_key_raw() {
+        return Err(CryptoError::Certificate);
+    }
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(issuer_der))
+        .map_err(|_| CryptoError::Certificate)?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        crate::tls::configuration_provider(),
+    )
+    .build()
+    .map_err(|_| CryptoError::Operation)?;
+    verifier
+        .verify_client_cert(&CertificateDer::from(leaf_der), &[], UnixTime::now())
+        .map_err(|_| CryptoError::Certificate)?;
+    Ok(())
+}
+
 /// Compare a one-use secret digest without leaking which byte differed.
-pub fn secret_matches(expected: &[u8; 32], supplied: &[u8]) -> Result<bool, crate::CryptoError> {
+#[must_use]
+pub fn secret_matches(expected: &[u8; 32], supplied: &[u8]) -> bool {
     if supplied.len() != expected.len() {
-        return Ok(false);
+        return false;
     }
     let difference = expected
         .iter()
@@ -381,7 +380,42 @@ pub fn secret_matches(expected: &[u8; 32], supplied: &[u8]) -> Result<bool, crat
         .fold(0_u8, |difference, (expected, supplied)| {
             difference | (expected ^ supplied)
         });
-    Ok(difference == 0)
+    difference == 0
+}
+
+fn parse_certificate(der: &[u8]) -> Result<X509Certificate<'_>, CryptoError> {
+    let (rest, certificate) =
+        x509_parser::parse_x509_certificate(der).map_err(|_| CryptoError::Certificate)?;
+    if !rest.is_empty() {
+        return Err(CryptoError::Certificate);
+    }
+    Ok(certificate)
+}
+
+fn parse_dedicated_client_leaf<'a>(
+    leaf_der: &'a [u8],
+    subject: &str,
+) -> Result<X509Certificate<'a>, CryptoError> {
+    let leaf = parse_certificate(leaf_der)?;
+    let usage = leaf.key_usage().map_err(|_| CryptoError::Certificate)?;
+    let eku = leaf
+        .extended_key_usage()
+        .map_err(|_| CryptoError::Certificate)?;
+    let single_name = {
+        let mut names = leaf.subject().iter_common_name();
+        let first = names.next().and_then(|name| name.as_str().ok());
+        (first, names.next().is_none())
+    };
+    if leaf.is_ca()
+        || !usage
+            .is_some_and(|usage| usage.value.digital_signature() && !usage.value.key_cert_sign())
+        || !eku.is_some_and(|eku| eku.value.client_auth && !eku.value.server_auth && !eku.value.any)
+        || subject.is_empty()
+        || single_name != (Some(subject), true)
+    {
+        return Err(CryptoError::Certificate);
+    }
+    Ok(leaf)
 }
 
 fn system_time_ms() -> Option<i64> {
@@ -435,6 +469,15 @@ fn prepare_params(
 mod tests {
     use super::*;
 
+    fn request_with(
+        configure: impl FnOnce(&mut rcgen::CertificateParams),
+        key: &KeyPair,
+    ) -> Vec<u8> {
+        let mut params = rcgen::CertificateParams::default();
+        configure(&mut params);
+        params.serialize_request(key).unwrap().der().to_vec()
+    }
+
     #[test]
     fn tether_proof_and_usage() {
         let key = generate_keypair().unwrap();
@@ -447,17 +490,23 @@ mod tests {
         tampered[last] ^= 1;
         assert!(verify_request(&tampered).is_err());
 
-        let mut privileged_params = rcgen::CertificateParams::default();
-        privileged_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let privileged_request = privileged_params
-            .serialize_request(&key)
-            .unwrap()
-            .der()
-            .to_vec();
-        assert!(matches!(
-            verify_request(&privileged_request),
-            Err(rcgen::Error::UnsupportedExtension)
-        ));
+        // A request may carry no certificate privileges of its own.
+        let privileged: [fn(&mut rcgen::CertificateParams); 4] = [
+            |params| params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained),
+            |params| params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign],
+            |params| params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth],
+            |params| {
+                params.subject_alt_names = vec![rcgen::SanType::DnsName(
+                    "gateway.example.test".try_into().unwrap(),
+                )];
+            },
+        ];
+        for configure in privileged {
+            assert_eq!(
+                verify_request(&request_with(configure, &key)).unwrap_err(),
+                CryptoError::Certificate
+            );
+        }
 
         let now_ms: i64 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -476,6 +525,7 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(check_dedicated_client_leaf(&chain.leaf_der, "alice@example.test").is_ok());
         assert!(
             verify_dedicated_client_certificate(
                 &chain.leaf_der,
@@ -495,6 +545,23 @@ mod tests {
             )
             .is_err()
         );
+        // The leaf must certify the laptop's own key.
+        let other = generate_keypair().unwrap();
+        assert_eq!(
+            verify_dedicated_client_certificate(
+                &chain.leaf_der,
+                &chain.issuer_der,
+                &other,
+                "alice@example.test",
+            )
+            .unwrap_err(),
+            CryptoError::Certificate
+        );
+        assert!(certificate_matches_key(&chain.leaf_der, &key).unwrap());
+        assert!(!certificate_matches_key(&chain.leaf_der, &other).unwrap());
+        // The issuer is a CA, never a dedicated client leaf.
+        assert!(check_dedicated_client_leaf(&chain.issuer_der, "alice@example.test").is_err());
+        assert!(check_dedicated_client_leaf(&chain.leaf_der, "").is_err());
 
         let (_, issuer) = x509_parser::parse_x509_certificate(&chain.issuer_der).unwrap();
         let (_, leaf) = x509_parser::parse_x509_certificate(&chain.leaf_der).unwrap();
@@ -507,10 +574,30 @@ mod tests {
         let eku = leaf.extended_key_usage().unwrap().unwrap();
         assert!(eku.value.client_auth);
         assert!(leaf.subject().to_string().contains("alice@example.test"));
+        assert_eq!(
+            certificate_expiry_ms(&chain.leaf_der),
+            Some(expires_at_ms.div_euclid(1000) * 1000)
+        );
 
-        assert!(secret_matches(&[7; 32], &[7; 32]).unwrap());
+        assert!(secret_matches(&[7; 32], &[7; 32]));
         let mut wrong_secret = [7; 32];
         wrong_secret[0] = 6;
-        assert!(!secret_matches(&[7; 32], &wrong_secret).unwrap());
+        assert!(!secret_matches(&[7; 32], &wrong_secret));
+        assert!(!secret_matches(&[7; 32], &[7; 31]));
+    }
+
+    #[test]
+    fn tether_pem_certificate() {
+        let chain = generate_simple_self_signed(vec!["example.test".to_string()]).unwrap();
+        let der = certificate_der_from_pem(&chain.cert.pem()).unwrap();
+        assert_eq!(der, chain.cert.der().as_ref());
+        assert_eq!(
+            certificate_der_from_pem(&chain.key_pair.serialize_pem().unwrap()).unwrap_err(),
+            CryptoError::Certificate
+        );
+        assert_eq!(
+            certificate_der_from_pem("not pem").unwrap_err(),
+            CryptoError::Certificate
+        );
     }
 }

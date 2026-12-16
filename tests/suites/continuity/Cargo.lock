@@ -2288,7 +2288,6 @@ name = "openshell-bootstrap"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "libc",
  "miette",
  "openshell-core",
  "openshell-crypto",

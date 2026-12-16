@@ -439,8 +439,18 @@ fn tether_proof_and_usage() {
     assert!(leaf.verify(&issuer.public_key().unwrap()).unwrap());
     let (_, parsed_leaf) = x509_parser::parse_x509_certificate(&chain.leaf_der).unwrap();
     assert!(!parsed_leaf.is_ca());
-    assert!(pki::secret_matches(&[7; 32], &[7; 32]).unwrap());
-    assert!(!pki::secret_matches(&[7; 32], &[8; 32]).unwrap());
+    let other = pki::generate_keypair().unwrap();
+    assert!(
+        pki::verify_dedicated_client_certificate(
+            &chain.leaf_der,
+            &chain.issuer_der,
+            &other,
+            "openssl-user",
+        )
+        .is_err()
+    );
+    assert!(pki::secret_matches(&[7; 32], &[7; 32]));
+    assert!(!pki::secret_matches(&[7; 32], &[8; 32]));
 }
 
 #[test]

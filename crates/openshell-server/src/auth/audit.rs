@@ -74,72 +74,190 @@ impl RequestOrigin {
 
 use super::authenticator::{AuthFailureReason, AuthMechanism, AuthRejection, bearer_credential};
 
+/// A tether lifecycle or connection event recorded for one pairing.
+///
+/// Events carry fingerprints, subjects, and addresses only, never
+/// certificates, keys, secrets, or evidence paths.
 #[cfg(unix)]
 pub enum TetherEvent<'a> {
-    Enrolled,
-    Connected,
-    Disconnected,
+    /// The gateway issued a dedicated credential for an approved user.
+    CredentialIssued {
+        grant: &'a openshell_tether::state::GrantRecord,
+        effective_scope: &'a str,
+        evidence_certificate_sha256: &'a str,
+    },
+    /// The laptop published the issued credential and the pairing is active.
+    Enrolled(&'a openshell_tether::state::GrantRecord),
+    /// An owner withdrew the pairing.
+    Revoked {
+        grant: &'a openshell_tether::state::GrantRecord,
+        initiator: openshell_tether::Side,
+    },
+    /// The dedicated credential expired.
     Expired,
-    Revoked,
-    ClientCertificateRejected,
-    Retry {
+    /// The withdrawn credential expired before the laptop confirmed the
+    /// withdrawal, so the gateway stopped delivering it.
+    DeliveryAbandoned,
+    /// An outbound session to the laptop became active.
+    Connected {
+        address: &'a str,
+        /// Sessions that started and ended since the previous event.
+        suppressed_reconnects: u32,
+    },
+    /// The active outbound session ended.
+    Disconnected { address: &'a str },
+    /// One connection attempt to a laptop address failed.
+    CandidateFailed {
         address: &'a str,
         failure: openshell_tether::FailureKind,
         next_attempt_at: Option<i64>,
     },
+    /// A client stream presented a certificate other than the active
+    /// dedicated leaf.
+    ClientCertificateRejected,
 }
 
+/// Emit the OCSF record for a tether event.
+///
+/// Connections and candidate failures are Network Activity, certificate
+/// rejection is an Authentication failure, and pairing lifecycle changes
+/// are Config State Change events.
 #[cfg(unix)]
 pub fn tether_event(pair: PairId, event: TetherEvent<'_>) {
     use base64::prelude::{BASE64_STANDARD, Engine as _};
-    use openshell_ocsf::{ConfigStateChangeBuilder, StateId};
+    use openshell_ocsf::{ConfigStateChangeBuilder, NetworkActivityBuilder, StateId};
     use std::fmt::Write as _;
 
-    let (action, state) = match event {
-        TetherEvent::Enrolled => ("tether_enrolled", StateId::Enabled),
-        TetherEvent::Connected => ("tether_connected", StateId::Enabled),
-        TetherEvent::Disconnected => ("tether_disconnected", StateId::Disabled),
-        TetherEvent::Expired => ("tether_expired", StateId::Disabled),
-        TetherEvent::Revoked => ("tether_revoked", StateId::Disabled),
-        TetherEvent::ClientCertificateRejected => {
-            ("tether_client_certificate_rejected", StateId::Enabled)
-        }
-        TetherEvent::Retry { .. } => ("tether_candidate_failed", StateId::Disabled),
-    };
     let context = crate::gateway_ocsf::context("", "");
-    let pair = BASE64_STANDARD.encode(pair.0);
-    let mut builder = ConfigStateChangeBuilder::new(&context)
-        .state(state, action)
-        .severity(SeverityId::Informational)
-        .status(StatusId::Success)
-        .unmapped("pairing_id", pair.clone());
-    let mut message = format!("{action} for pairing {pair}");
-    if matches!(event, TetherEvent::ClientCertificateRejected) {
-        builder = builder
-            .severity(SeverityId::Medium)
-            .status(StatusId::Failure);
-    }
-
-    if let TetherEvent::Retry {
-        address,
-        failure,
-        next_attempt_at,
-    } = event
-    {
-        builder = builder
-            .severity(SeverityId::Low)
-            .status(StatusId::Failure)
-            .unmapped("destination", address.to_owned())
-            .unmapped("failure", failure.as_str());
-        let _ = write!(message, " at {address} ({})", failure.as_str());
-        if let Some(next) =
-            next_attempt_at.and_then(|time| jiff::Timestamp::from_millisecond(time).ok())
-        {
-            builder = builder.unmapped("next_attempt_at", next.to_string());
-            let _ = write!(message, ". Next attempt at {next}");
+    let pairing = BASE64_STANDARD.encode(pair.0);
+    let network = |activity, action: &str, address: &str| {
+        NetworkActivityBuilder::new(&context)
+            .activity(activity)
+            .dst_endpoint(tether_endpoint(address))
+            .severity(SeverityId::Informational)
+            .status(StatusId::Success)
+            .unmapped("pairing_id", pairing.clone())
+            .message(format!("{action} for pairing {pairing} at {address}"))
+    };
+    let lifecycle = |state, action: &str| {
+        ConfigStateChangeBuilder::new(&context)
+            .state(state, action)
+            .severity(SeverityId::Informational)
+            .status(StatusId::Success)
+            .unmapped("pairing_id", pairing.clone())
+            .message(format!("{action} for pairing {pairing}"))
+    };
+    let event = match event {
+        TetherEvent::CredentialIssued {
+            grant,
+            effective_scope,
+            evidence_certificate_sha256,
+        } => tether_grant_fields(
+            lifecycle(StateId::Enabled, "tether_credential_issued"),
+            grant,
+        )
+        .unmapped("effective_scope", effective_scope.to_owned())
+        .unmapped(
+            "evidence_certificate_sha256",
+            evidence_certificate_sha256.to_owned(),
+        )
+        .build(),
+        TetherEvent::Enrolled(grant) => {
+            tether_grant_fields(lifecycle(StateId::Enabled, "tether_enrolled"), grant).build()
         }
+        TetherEvent::Revoked { grant, initiator } => {
+            tether_grant_fields(lifecycle(StateId::Disabled, "tether_revoked"), grant)
+                .unmapped(
+                    "initiator",
+                    match initiator {
+                        openshell_tether::Side::Gateway => "gateway",
+                        openshell_tether::Side::Laptop => "laptop",
+                    },
+                )
+                .build()
+        }
+        TetherEvent::Expired => lifecycle(StateId::Disabled, "tether_expired").build(),
+        TetherEvent::DeliveryAbandoned => {
+            lifecycle(StateId::Disabled, "tether_withdrawal_delivery_abandoned").build()
+        }
+        TetherEvent::Connected {
+            address,
+            suppressed_reconnects,
+        } => {
+            let mut builder = network(ActivityId::Open, "tether_connected", address);
+            if suppressed_reconnects > 0 {
+                builder = builder.unmapped("suppressed_reconnects", suppressed_reconnects);
+            }
+            builder.build()
+        }
+        TetherEvent::Disconnected { address } => {
+            network(ActivityId::Close, "tether_disconnected", address).build()
+        }
+        TetherEvent::CandidateFailed {
+            address,
+            failure,
+            next_attempt_at,
+        } => {
+            let mut message =
+                format!("tether_candidate_failed for pairing {pairing} at {address} ({failure})");
+            let mut builder = network(ActivityId::Fail, "tether_candidate_failed", address)
+                .severity(SeverityId::Low)
+                .status(StatusId::Failure)
+                .status_detail(failure.to_string())
+                .unmapped("failure", failure.to_string());
+            if let Some(next) =
+                next_attempt_at.and_then(|time| jiff::Timestamp::from_millisecond(time).ok())
+            {
+                builder = builder.unmapped("next_attempt_at", next.to_string());
+                let _ = write!(message, ". Next attempt at {next}");
+            }
+            builder.message(message).build()
+        }
+        TetherEvent::ClientCertificateRejected => failed_authentication(
+            AuthenticationBuilder::new(
+                &context,
+                User::unidentified(),
+                Service::new("openshell-gateway"),
+            )
+            .auth_protocol_other(AuthMechanism::Mtls.as_str())
+            .src_endpoint(ConnectionSource::Tether(pair).endpoint()),
+            AuthFailureReason::InvalidCredential,
+            &format!("tether_client_certificate_rejected for pairing {pairing}"),
+        )
+        .unmapped("pairing_id", pairing.clone())
+        .build(),
+    };
+    ocsf_emit!(event);
+}
+
+/// Record the delegated identity and fingerprints of a tether grant.
+#[cfg(unix)]
+fn tether_grant_fields<'a>(
+    builder: openshell_ocsf::ConfigStateChangeBuilder<'a>,
+    grant: &openshell_tether::state::GrantRecord,
+) -> openshell_ocsf::ConfigStateChangeBuilder<'a> {
+    builder
+        .unmapped("subject", grant.subject.clone())
+        .unmapped("issued_leaf_sha256", hex::encode(grant.issued_leaf_digest))
+        .unmapped(
+            "laptop_transport_sha256",
+            hex::encode(grant.laptop_transport_leaf_digest),
+        )
+}
+
+/// The OCSF endpoint for a laptop `HOST:PORT` route.
+#[cfg(unix)]
+fn tether_endpoint(address: &str) -> Endpoint {
+    if let Ok(socket) = address.parse::<SocketAddr>() {
+        return Endpoint::from_ip(socket.ip(), socket.port());
     }
-    ocsf_emit!(builder.message(message).build());
+    match address
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+    {
+        Some((host, port)) => Endpoint::from_domain(host, port),
+        None => Endpoint::from_name(address),
+    }
 }
 
 fn severity(reason: AuthFailureReason) -> SeverityId {
@@ -226,14 +344,28 @@ fn authentication_failure(
     reason: AuthFailureReason,
 ) {
     let ctx = crate::gateway_ocsf::context("", "");
-    let builder = authentication(&ctx, path, origin, user, mechanism)
+    let builder = failed_authentication(
+        authentication(&ctx, path, origin, user, mechanism),
+        reason,
+        "authentication failed",
+    );
+    ocsf_emit!(builder.build());
+}
+
+/// Mark `builder` as an authentication refused for `reason`, with a message
+/// that starts with `summary`.
+fn failed_authentication<'a>(
+    builder: AuthenticationBuilder<'a>,
+    reason: AuthFailureReason,
+    summary: &str,
+) -> AuthenticationBuilder<'a> {
+    builder
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
         .severity(severity(reason))
         .status(StatusId::Failure)
         .status_detail(reason.as_str())
-        .message(format!("authentication failed: {}", reason.as_str()));
-    ocsf_emit!(builder.build());
+        .message(format!("{summary}: {}", reason.as_str()))
 }
 
 /// How long a credential stays logged on before its next use records a new

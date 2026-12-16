@@ -114,6 +114,13 @@ async fn tether_status_contract() -> Result<()> {
         ]
     );
     assert_eq!(connected["side"], "laptop");
+    // The fingerprint reads the same as in the enrollment prompts.
+    let peer = connected["peer_fingerprint"].as_str().unwrap();
+    assert_eq!(peer.len(), 64);
+    assert!(
+        peer.bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
     assert!(connected["active_streams"].is_u64());
     assert!(
         connected["last_connected_at"]
@@ -127,6 +134,26 @@ async fn tether_status_contract() -> Result<()> {
         connected["local_endpoint"],
         format!("https://{}", fixture.local_address())
     );
+    let gateway = wait_state(&fixture, "gw", "connected").await?;
+    assert_eq!(gateway["side"], "gateway");
+    assert_eq!(
+        gateway["selected_address"],
+        fixture.primary_route().to_string()
+    );
+
+    // A running listener whose gateway is gone reports that it is waiting.
+    fixture.stop_gateway().await?;
+    let waiting = wait_observation(&fixture, "lap", |json| {
+        json["state"] == "waiting" && json["last_error"] == "interrupted"
+    })
+    .await?;
+    assert_eq!(waiting["active_streams"], 0);
+    assert!(waiting["last_connected_at"].is_string());
+    assert!(
+        inspect(&fixture, "lap", false)
+            .await?
+            .contains("Check the approved route and gateway service.")
+    );
 
     fixture.stop_listener().await?;
     let stopped = wait_state(&fixture, "lap", "stopped").await?;
@@ -138,7 +165,6 @@ async fn tether_status_contract() -> Result<()> {
             .contains("tether listen")
     );
 
-    fixture.stop_gateway().await?;
     let mut revoke = fixture
         .cli()
         .args(["tether", "revoke", "--state-dir"])
@@ -307,8 +333,10 @@ async fn tether_diagnosis() -> Result<()> {
 }
 
 async fn serve_wrong_peer(listener: TcpListener) {
-    use openshell_tether::transport::{PeerTrust, TransportIdentity, accept, candidate_deadline};
-    use openshell_tether::{Phase, Side};
+    use openshell_tether::Side;
+    use openshell_tether::transport::{
+        ChannelPurpose, PeerTrust, TransportIdentity, accept, candidate_deadline,
+    };
 
     let wrong = TransportIdentity::generate(Side::Laptop).unwrap();
     let unrelated = TransportIdentity::generate(Side::Gateway).unwrap();
@@ -316,9 +344,9 @@ async fn serve_wrong_peer(listener: TcpListener) {
     while let Ok((socket, _)) = listener.accept().await {
         let _ = accept(
             socket,
-            &trust,
+            Some(&trust),
             &wrong,
-            Phase::Active,
+            ChannelPurpose::Active,
             candidate_deadline(Instant::now()),
         )
         .await;
