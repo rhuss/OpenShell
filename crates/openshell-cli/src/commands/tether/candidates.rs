@@ -80,6 +80,10 @@ where
     pub(super) async fn next(&mut self) -> io::Result<F::Output> {
         loop {
             tokio::select! {
+                // Finished and evicted candidates are reaped before the next
+                // accept, so an evicted candidate's socket closes at once and
+                // at most MAX_PENDING_CANDIDATES sockets stay open.
+                biased;
                 Some(finished) = self.pending.next() => {
                     // A dropped candidate already left `order`.
                     if let Ok((id, output)) = finished {
