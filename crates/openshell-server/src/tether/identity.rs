@@ -101,11 +101,13 @@ fn verify_user_chain_with(
 pub fn approval(config: &Config, user_cert: &Path, server_ca: &Path) -> Result<Approval> {
     let user_chain = load_certificate_file(user_cert)?;
     let identity = verify_user_chain(config, &user_chain)?;
+    // The laptop profile trusts only the first certificate, so approval
+    // verifies the gateway with that certificate alone.
     let server_ca_chain = load_certificate_file(server_ca)?;
     let Some(server_ca_certificate) = server_ca_chain.first() else {
         return Err(Error::config("tether server CA contains no certificate"));
     };
-    verify_server_identity(config, server_ca_chain.clone())?;
+    verify_server_identity(config, server_ca_certificate.clone())?;
 
     let leaf = user_chain
         .first()
@@ -388,10 +390,7 @@ fn reject_reserved_roles(identity: &Identity) -> Result<()> {
     Ok(())
 }
 
-fn verify_server_identity(
-    config: &Config,
-    server_ca_chain: Vec<CertificateDer<'static>>,
-) -> Result<()> {
+fn verify_server_identity(config: &Config, server_ca: CertificateDer<'static>) -> Result<()> {
     let Some(tls) = config.tls.as_ref() else {
         return Err(Error::config("tether approval requires gateway TLS"));
     };
@@ -400,11 +399,9 @@ fn verify_server_identity(
         return Err(Error::config("gateway server certificate chain is empty"));
     };
     let mut roots = RootCertStore::empty();
-    for certificate in server_ca_chain {
-        roots
-            .add(certificate)
-            .map_err(|error| Error::config(format!("invalid tether server CA: {error}")))?;
-    }
+    roots
+        .add(server_ca)
+        .map_err(|error| Error::config(format!("invalid tether server CA: {error}")))?;
     let verifier = WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
         openshell_crypto::tls::configuration_provider(),
@@ -415,7 +412,11 @@ fn verify_server_identity(
         .map_err(|_| Error::config("invalid tether loopback server name"))?;
     verifier
         .verify_server_cert(&leaf, intermediates, &server_name, &[], UnixTime::now())
-        .map_err(|error| Error::config(format!("gateway loopback identity is invalid: {error}")))?;
+        .map_err(|error| {
+            Error::config(format!(
+                "gateway loopback identity is invalid: {error}; the first certificate in the server CA file must sign the gateway certificate"
+            ))
+        })?;
     Ok(())
 }
 
@@ -776,5 +777,27 @@ pub(super) mod tests {
 
         let other_ca_path = write(&directory.path().join("other-ca.crt"), &other_ca.pem());
         assert!(approval(&config, &user_path, &other_ca_path).is_err());
+
+        // Only the first certificate of a CA bundle reaches the laptop, so it
+        // alone must verify the gateway.
+        let server_ca_pem = std::fs::read_to_string(&server_ca).unwrap();
+        let trailing = write(
+            &directory.path().join("trailing-ca.crt"),
+            &format!("{}\n{server_ca_pem}", other_ca.pem()),
+        );
+        let error = approval(&config, &user_path, &trailing)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("first certificate"), "{error}");
+        let leading = write(
+            &directory.path().join("leading-ca.crt"),
+            &format!("{server_ca_pem}\n{}", other_ca.pem()),
+        );
+        assert_eq!(
+            approval(&config, &user_path, &leading)
+                .unwrap()
+                .server_ca_der,
+            approved.server_ca_der
+        );
     }
 }
