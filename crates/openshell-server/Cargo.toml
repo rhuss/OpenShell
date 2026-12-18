@@ -11,7 +11,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-openshell-crypto = { workspace = true, features = ["tls-kube", "tls-sqlx"] }
+openshell-crypto = { workspace = true, features = ["csr", "tls-kube", "tls-sqlx"] }
 openshell-bootstrap = { path = "../openshell-bootstrap" }
 openshell-core = { path = "../openshell-core", default-features = false, features = ["jwt", "oauth", "otel"] }
 openshell-credential-issuer = { path = "../openshell-credential-issuer" }
@@ -27,6 +27,7 @@ openshell-spire = { path = "../openshell-spire" }
 openshell-supervisor-middleware = { path = "../openshell-supervisor-middleware" }
 openshell-supervisor-control = { path = "../openshell-supervisor-control" }
 openshell-supervisor-middleware-builtins = { path = "../openshell-supervisor-middleware-builtins" }
+openshell-tether = { path = "../openshell-tether" }
 
 # Kubernetes client used by ServiceAccount bootstrap authentication and the
 # `generate-certs` subcommand.

@@ -20,3 +20,8 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # Relative to the profile store dir (`e2e/rust/target/nextest/e2e-kubernetes/`).
 [profile.e2e-kubernetes.junit]
 path = "../../../../../results/e2e-kubernetes.xml"
+# tether_recovery_trials runs about fifty forced disconnects, restarts and
+# simulated route changes against a loopback gateway.
+[[profile.ci.overrides]]
+filter = "package(openshell-cli) and test(=tether_recovery_trials)"
+slow-timeout = { period = "60s", terminate-after = 4 }
