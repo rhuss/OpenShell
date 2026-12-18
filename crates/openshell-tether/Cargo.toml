@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-tether"
+description = "Private protocol, state, and transport primitives for gateway tethers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+openshell-core = { path = "../openshell-core", default-features = false }
+openshell-crypto = { workspace = true }
+rcgen = { workspace = true }
+time = { version = "0.3", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[dev-dependencies]
+# Tests issue tether credentials from verified requests.
+openshell-crypto = { workspace = true, features = ["csr"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

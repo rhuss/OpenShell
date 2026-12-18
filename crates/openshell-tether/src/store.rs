@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Owner-only persistent storage for one tether state directory.
+
+use openshell_core::config::{
+    OwnerOnlyDirError, validate_owner_only_dir, validate_owner_only_dir_path,
+};
+use rustix::fs::{FlockOperation, flock};
+use rustix::process::geteuid;
+use serde::{Deserialize, Serialize};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use thiserror::Error;
+
+use crate::state::{Record, RevocationRecord, STATE_VERSION, StateError, validate_transition};
+use crate::wire::Generation;
+
+const MAX_STATE_BYTES: u64 = 1024 * 1024;
+const STATE_FILE: &str = "state.json";
+const LOCK_FILE: &str = ".lock";
+
+type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("tether state directory is unsafe")]
+    UnsafePath,
+    #[error("tether state directory is already locked")]
+    AlreadyLocked,
+    #[error("tether state has invalid permissions or ownership")]
+    UnsafeState,
+    #[error("tether state is malformed or unsupported")]
+    MalformedState,
+    #[error("tether state generation conflict")]
+    Conflict,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    State(#[from] StateError),
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRecord {
+    version: u8,
+    generation: Generation,
+    record: Record,
+}
+
+pub struct Store {
+    directory: PathBuf,
+    _lock: File,
+    pending_withdrawal: Option<RevocationRecord>,
+    #[cfg(test)]
+    withdrawal_crash: Option<CrashStage>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum CrashStage {
+    BeforeWrite,
+    AfterWrite,
+    AfterRename,
+    AfterDirectorySync,
+}
+
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+impl Store {
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(crate) fn validate_existing_directory(path: &Path) -> Result<()> {
+        validate_owner_only_dir(path).map_err(directory_error)
+    }
+
+    pub fn open(directory: &Path) -> Result<Self> {
+        validate_owner_only_dir_path(directory).map_err(directory_error)?;
+        create_or_validate_directory(directory)?;
+        let lock_path = directory.join(LOCK_FILE);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)?;
+        validate_private_file(&lock_path)?;
+        flock(&lock, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| StoreError::AlreadyLocked)?;
+        let store = Self {
+            directory: directory.to_path_buf(),
+            _lock: lock,
+            pending_withdrawal: None,
+            #[cfg(test)]
+            withdrawal_crash: None,
+        };
+        if store.state_path().exists() {
+            store.read_stored()?;
+        }
+        Ok(store)
+    }
+
+    pub fn read(&self) -> Result<Option<Record>> {
+        if let Some(fenced) = &self.pending_withdrawal {
+            return Ok(Some(Record::Revocation(fenced.clone())));
+        }
+        Ok(self.read_stored()?.map(|stored| stored.record))
+    }
+
+    pub fn generation(&self) -> Result<Option<Generation>> {
+        Ok(self.read_stored()?.map(|stored| stored.generation))
+    }
+
+    pub fn commit(&mut self, expected: Option<Generation>, next: &Record) -> Result<Generation> {
+        if self.pending_withdrawal.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        #[allow(clippy::needless_pass_by_ref_mut)]
+        let (generation, bytes) = self.prepare_commit(expected, next)?;
+        self.write_stored(&bytes)?;
+        Ok(generation)
+    }
+
+    pub(crate) fn stage_withdrawal(&mut self, next: RevocationRecord) -> Result<()> {
+        self.pending_withdrawal = Some(next);
+        self.flush_withdrawal()
+    }
+
+    /// Retry a failed withdrawal write while continuing to fence the pairing.
+    pub fn flush_withdrawal(&mut self) -> Result<()> {
+        let Some(next) = &self.pending_withdrawal else {
+            return Ok(());
+        };
+        let expected = next.generation.checked_sub(1).ok_or(StoreError::Conflict)?;
+        let current = self.read_stored()?.ok_or(StoreError::Conflict)?;
+        let terminal = Record::Revocation(next.clone());
+        #[cfg(test)]
+        if let Some(stage) = self.withdrawal_crash.take() {
+            self.commit_crash_after(stage, Some(expected), &terminal)?;
+        }
+        if current.record == terminal {
+            // A previous rename may have succeeded before directory sync failed.
+            File::open(&self.directory)?.sync_all()?;
+        } else {
+            let (_, bytes) = self.prepare_commit(Some(expected), &terminal)?;
+            self.write_stored(&bytes)?;
+        }
+        self.pending_withdrawal = None;
+        Ok(())
+    }
+
+    /// Interrupt the next withdrawal write at `stage`.
+    #[cfg(test)]
+    pub(crate) fn fail_next_withdrawal_write_at(&mut self, stage: CrashStage) {
+        self.withdrawal_crash = Some(stage);
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.directory.join(STATE_FILE)
+    }
+
+    fn read_stored(&self) -> Result<Option<StoredRecord>> {
+        let path = self.state_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        validate_private_file(&path)?;
+        let metadata = std::fs::metadata(&path)?;
+        if metadata.len() > MAX_STATE_BYTES {
+            return Err(StoreError::MalformedState);
+        }
+        let mut bytes = Vec::new();
+        File::open(&path)?
+            .take(MAX_STATE_BYTES)
+            .read_to_end(&mut bytes)?;
+        let stored = serde_json::from_slice::<StoredRecord>(&bytes)
+            .map_err(|_| StoreError::MalformedState)?;
+        if stored.version != STATE_VERSION || stored.generation == 0 {
+            return Err(StoreError::MalformedState);
+        }
+        stored.record.validate()?;
+        Ok(Some(stored))
+    }
+
+    fn prepare_commit(
+        &self,
+        expected: Option<Generation>,
+        next: &Record,
+    ) -> Result<(Generation, Vec<u8>)> {
+        let current = self.read_stored()?;
+        let current_generation = current.as_ref().map(|stored| stored.generation);
+        if current_generation != expected {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(current) = &current
+            && current.record == *next
+        {
+            return Ok((current.generation, Vec::new()));
+        }
+        validate_transition(current.as_ref().map(|stored| &stored.record), next)?;
+        next.validate()?;
+        let generation = current_generation.map_or(1, |generation| generation + 1);
+        if let Some(record_generation) = next.generation()
+            && record_generation != generation
+        {
+            return Err(StateError::InvalidRecord.into());
+        }
+        let stored = StoredRecord {
+            version: STATE_VERSION,
+            generation,
+            record: next.clone(),
+        };
+        let bytes = serde_json::to_vec(&stored).map_err(|_| StoreError::MalformedState)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(StoreError::MalformedState);
+        }
+        Ok((generation, bytes))
+    }
+
+    fn write_stored(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let temporary = self.temporary_path();
+        let result =
+            write_temporary_then_rename(&temporary, &self.state_path(), &self.directory, bytes);
+        if result.is_err() && temporary.exists() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn commit_crash_after(
+        &self,
+        stage: CrashStage,
+        expected: Option<Generation>,
+        next: &Record,
+    ) -> Result<Generation> {
+        let (generation, bytes) = self.prepare_commit(expected, next)?;
+        if bytes.is_empty() {
+            return Err(StoreError::Conflict);
+        }
+        let temporary = self.temporary_path();
+        let result = write_with_crash_stage(
+            stage,
+            &temporary,
+            &self.state_path(),
+            &self.directory,
+            &bytes,
+        );
+        if result.is_err() && temporary.exists() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result?;
+        Ok(generation)
+    }
+
+    fn temporary_path(&self) -> PathBuf {
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        self.directory
+            .join(format!(".state.json.{}.{}.tmp", process::id(), sequence))
+    }
+}
+
+fn create_or_validate_directory(directory: &Path) -> Result<()> {
+    match validate_owner_only_dir(directory) {
+        Err(OwnerOnlyDirError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.mode(0o700).recursive(true).create(directory)?;
+            validate_owner_only_dir(directory).map_err(directory_error)
+        }
+        result => result.map_err(directory_error),
+    }
+}
+
+fn directory_error(error: OwnerOnlyDirError) -> StoreError {
+    match error {
+        OwnerOnlyDirError::Path => StoreError::UnsafePath,
+        OwnerOnlyDirError::NotDirectory | OwnerOnlyDirError::Owner | OwnerOnlyDirError::Mode => {
+            StoreError::UnsafeState
+        }
+        OwnerOnlyDirError::Io(error) => StoreError::Io(error),
+    }
+}
+
+fn validate_private_file(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.uid() != geteuid().as_raw() {
+        return Err(StoreError::UnsafeState);
+    }
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        return Err(StoreError::UnsafeState);
+    }
+    Ok(())
+}
+
+fn write_temporary_then_rename(
+    temporary: &Path,
+    destination: &Path,
+    directory: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(temporary, destination)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_with_crash_stage(
+    stage: CrashStage,
+    temporary: &Path,
+    destination: &Path,
+    directory: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    if matches!(stage, CrashStage::BeforeWrite) {
+        return Err(std::io::Error::other("simulated crash").into());
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temporary)?;
+    file.write_all(bytes)?;
+    if matches!(stage, CrashStage::AfterWrite) {
+        return Err(std::io::Error::other("simulated crash").into());
+    }
+    file.sync_all()?;
+    std::fs::rename(temporary, destination)?;
+    if matches!(stage, CrashStage::AfterRename) {
+        return Err(std::io::Error::other("simulated crash").into());
+    }
+    File::open(directory)?.sync_all()?;
+    if matches!(stage, CrashStage::AfterDirectorySync) {
+        return Err(std::io::Error::other("simulated crash").into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{PairId, Phase};
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    fn owner_tempdir() -> TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        directory
+    }
+
+    fn invitation() -> Record {
+        Record::Invitation(crate::state::InvitationRecord {
+            invitation_id: [1; 32],
+            expires_at_ms: 4_000_000_000_000,
+            secret_digest: [2; 32],
+            laptop_transport_ca: vec![3],
+            laptop_transport_leaf_digest: [4; 32],
+            user_key_digest: [5; 32],
+        })
+    }
+
+    fn enrollment(pairing_id: PairId) -> Record {
+        Record::Enrollment(crate::state::EnrollmentRecord {
+            invitation_id: [1; 32],
+            pairing_id,
+            expires_at_ms: 4_000_000_000_000,
+            gateway_transport_leaf_digest: [6; 32],
+            gateway_transport_ca: vec![10],
+            laptop_transport_identity: crate::state::StoredTransportIdentity {
+                certificate_der: vec![11],
+                private_key_pkcs8: vec![12],
+            },
+            profile_name: "tether-demo".into(),
+            client_key_reference: "user-key".into(),
+            listen_address: "192.0.2.10:18443".into(),
+            allow_wildcard: false,
+            local_address: "127.0.0.1:17671".into(),
+            signing_request: vec![7],
+            issuance_receipt: [8; 32],
+            public_client_issuer: Vec::new(),
+            issued_leaf: Vec::new(),
+            issued_leaf_digest: [0; 32],
+            server_ca: Vec::new(),
+            subject: String::new(),
+            publication_phase: Phase::Claimed,
+            credential_expires_at_ms: 0,
+            commit_receipt: [0; 32],
+        })
+    }
+
+    #[test]
+    fn tether_state_crash() {
+        for stage in [
+            CrashStage::BeforeWrite,
+            CrashStage::AfterWrite,
+            CrashStage::AfterRename,
+            CrashStage::AfterDirectorySync,
+        ] {
+            let directory = owner_tempdir();
+            let mut store = Store::open(directory.path()).unwrap();
+            store.commit(None, &invitation()).unwrap();
+            let old = store.read().unwrap().unwrap();
+            let next = enrollment(PairId([9; 16]));
+            assert!(store.commit_crash_after(stage, Some(1), &next).is_err());
+            drop(store);
+            let reopened = Store::open(directory.path()).unwrap();
+            let observed = reopened.read().unwrap().unwrap();
+            match stage {
+                CrashStage::BeforeWrite | CrashStage::AfterWrite => assert_eq!(observed, old),
+                CrashStage::AfterRename | CrashStage::AfterDirectorySync => {
+                    assert_eq!(observed, next);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tether_store_safety() {
+        let directory = owner_tempdir();
+        let mut store = Store::open(directory.path()).unwrap();
+        assert!(Store::open(directory.path()).is_err());
+        store.commit(None, &invitation()).unwrap();
+        assert!(store.commit(Some(0), &invitation()).is_err());
+        assert_eq!(store.commit(Some(1), &invitation()).unwrap(), 1);
+        drop(store);
+
+        assert!(Store::open(Path::new("relative")).is_err());
+        let traversal = directory.path().join("..").join("state");
+        assert!(Store::open(&traversal).is_err());
+        let state_path = directory.path().join(STATE_FILE);
+        let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let permissive = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(permissive.path(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(Store::open(permissive.path()).is_err());
+
+        let symlinked = tempfile::tempdir().unwrap();
+        let target = symlinked.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = symlinked.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Store::open(&link).is_err());
+    }
+
+    #[test]
+    fn tether_state_rejects_unsupported_and_stale_records() {
+        let directory = owner_tempdir();
+        let mut store = Store::open(directory.path()).unwrap();
+        let generation = store.commit(None, &invitation()).unwrap();
+        assert_eq!(generation, 1);
+        drop(store);
+
+        let original = std::fs::read(directory.path().join(STATE_FILE)).unwrap();
+        let unsupported = String::from_utf8(original.clone()).unwrap().replacen(
+            "\"version\":1",
+            "\"version\":99",
+            1,
+        );
+        std::fs::write(directory.path().join(STATE_FILE), unsupported).unwrap();
+        assert!(Store::open(directory.path()).is_err());
+        std::fs::write(directory.path().join(STATE_FILE), original).unwrap();
+
+        let mut store = Store::open(directory.path()).unwrap();
+        let next = enrollment(PairId([10; 16]));
+        assert!(store.commit(Some(0), &next).is_err());
+        assert!(store.commit(Some(1), &next).is_ok());
+    }
+}
