@@ -85,6 +85,7 @@ wrappers = [
     "russh",
     "rustls",
     "rustls-webpki",
+    "x509-parser",
 ]
 
 [[bans.deny]]

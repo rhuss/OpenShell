@@ -11,6 +11,9 @@
 #   `kubernetes_driver: true` runs the standalone Kubernetes compute driver,
 #   whose binary not every caller builds, so its rows run only when the
 #   caller asks for them (`--kubernetes-driver`).
+#   `desktop_driver: true` needs a compute driver built in ai-openshell/desktop
+#   and staged in artifacts/drivers/. `matrix` lists its rows only with
+#   `--desktop-driver`, which no workflow passes, so they run only by hand.
 # - suites: what a row runs, as `run` flags: `family` (a Cargo workspace under
 #   tests/suites/), and optionally `package`, `disruption`, `test_threads` and
 #   `test_timeout`. The name is the suite's part of the check name.
@@ -23,7 +26,7 @@
 # picks the machine CI runs on.
 
 installers:
-  binaries:                   {}
+  binaries:                   { desktop_driver: true }
   k3s:                        {}
   k3s-additional-ca:          {}
   k3s-additional-ca-shared:   {}
@@ -83,6 +86,7 @@ suites:
   features/driver-config:             { family: features, package: driver-config }
   features/gateway-mtls:              { family: features, package: gateway-mtls }
   features/gateway-session-migration: { family: features, package: gateway-session-migration, test_threads: 1, test_timeout: 900 }
+  features/gateway-tether:            { family: features, package: gateway-tether, test_timeout: 300 }
   # No rows until a GPU environment exists (#6565).
   features/gpu:                       { family: features, package: gpu, test_timeout: 1200 }
   features/host-gateway:              { family: features, package: host-gateway }
@@ -103,6 +107,13 @@ suites:
   features/transparent-tcp:           { family: features, package: transparent-tcp }
 
 rows:
+  # Manual only (see TESTING.md, Docker and Podman environments): CI never
+  # selects this row. Stage the Desktop Docker driver, then run:
+  #   nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  #     --suite features/gateway-tether --environment ubuntu-docker-rootful-gateway-tether \
+  #     --installer binaries
+  - { suite: features/gateway-tether, environment: ubuntu-docker-rootful-gateway-tether, installer: binaries }
+
   # Kubernetes (k3s).
   - { suite: conformance,                        environment: ubuntu-k3s,                                  installer: k3s }
   - { suite: continuity/gateway-restart,         environment: ubuntu-k3s,                                  installer: k3s }

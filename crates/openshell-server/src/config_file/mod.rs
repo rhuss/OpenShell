@@ -243,6 +243,8 @@ pub struct GatewayFileSection {
     #[serde(default)]
     pub tls: Option<GatewayTlsFileConfig>,
     #[serde(default)]
+    pub tether: Option<GatewayTetherFileConfig>,
+    #[serde(default)]
     pub oidc: Option<OidcConfig>,
     #[serde(default)]
     pub auth: Option<GatewayAuthConfig>,
@@ -276,6 +278,14 @@ pub struct GatewayFileSection {
     // rejected in [`load`].
     #[serde(default)]
     pub database_url: Option<String>,
+}
+
+/// `[openshell.gateway.tether]`: opt-in outbound tether state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayTetherFileConfig {
+    /// Absolute owner-only directory for gateway tether state.
+    pub state_dir: PathBuf,
 }
 
 /// `[openshell.gateway.supervisor_pool]`: optional tuning of the shared

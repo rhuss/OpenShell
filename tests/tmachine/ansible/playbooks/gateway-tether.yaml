@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+
+---
+- name: Prepare the disposable gateway tether environment
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Reserve the gateway owner's private tether state
+      become: true
+      ansible.builtin.file:
+        path: /var/lib/openshell/tether-test
+        state: directory
+        owner: tmachine
+        group: tmachine
+        mode: "0700"
+
+    - name: Enable mTLS and tethering on the existing loopback address
+      ansible.builtin.include_role:
+        name: gateway_overrides
+      vars:
+        gateway_overrides_name: gateway-tether
+        gateway_overrides_content: |
+          [openshell.gateway]
+          disable_tls = false
+          guest_tls_ca = "/var/lib/openshell/pki/ca.crt"
+
+          [openshell.gateway.auth]
+          allow_unauthenticated_users = false
+
+          [openshell.gateway.mtls_auth]
+          enabled = true
+
+          [openshell.gateway.tls]
+          cert_path = "/var/lib/openshell/pki/server/tls.crt"
+          key_path = "/var/lib/openshell/pki/server/tls.key"
+          client_ca_path = "/var/lib/openshell/pki/ca.crt"
+
+          [openshell.gateway.tether]
+          state_dir = "/var/lib/openshell/tether-test"
+
+          [openshell.drivers.docker]
+          grpc_endpoint = "https://127.0.0.1:17670"
+
+    - name: Publish the tether capability
+      ansible.builtin.include_tasks: test-env.yaml
+      vars:
+        test_env_name: gateway-tether
+        test_env_vars:
+          OPENSHELL_TEST_TETHER_GATEWAY_STATE: "/var/lib/openshell/tether-test"
