@@ -193,11 +193,14 @@ fn sync_directory(path: &Path) -> Result<()> {
         .wrap_err_with(|| format!("failed to sync {}", path.display()))
 }
 
+/// A tether profile reaches the gateway through the local listener, but the
+/// gateway itself runs on another machine, so the profile is remote: commands
+/// that hand the gateway a path on this machine's disk must refuse it.
 fn client_profile_metadata(name: &str, port: u16) -> GatewayMetadata {
     GatewayMetadata {
         name: name.to_string(),
         gateway_endpoint: format!("https://127.0.0.1:{port}"),
-        is_remote: false,
+        is_remote: true,
         gateway_port: port,
         auth_mode: Some("mtls".to_string()),
         ..Default::default()
@@ -330,6 +333,9 @@ mod tests {
             assert_eq!(published.name, "tether-demo");
             assert_eq!(published.gateway_endpoint, "https://127.0.0.1:17671");
             assert_eq!(published.auth_mode.as_deref(), Some("mtls"));
+            // The endpoint is the local listener, but the gateway runs on
+            // another machine: nothing may assume it shares this filesystem.
+            assert!(published.is_remote);
             assert_eq!(load_active_gateway().as_deref(), Some("existing"));
 
             let profile = user.join("openshell/gateways/tether-demo");
