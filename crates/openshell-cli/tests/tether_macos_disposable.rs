@@ -127,23 +127,55 @@ async fn reconnect(deadline: Duration) -> Result<()> {
     Ok(())
 }
 
+/// A shell command that succeeds once `ssh` completes an exchange with the
+/// sandbox within `seconds`.
+///
+/// The sandbox shell returns its input. The pipes have no terminal that could
+/// echo it locally, so the reply comes from the sandbox.
+fn ssh_exchange(ssh: &str, seconds: u32) -> String {
+    format!(
+        r#"reply=$(printf 'recovered\n' | /usr/bin/perl -e 'alarm shift; exec @ARGV or die' {seconds} {ssh}) && test "$reply" = recovered"#
+    )
+}
+
+#[tokio::test]
+async fn tether_ssh_check_needs_a_sandbox_reply() -> Result<()> {
+    for (child, answers) in [
+        // Returns what it receives, like the sandbox shell of the trial.
+        ("/bin/cat", true),
+        ("/bin/sleep 30", false),
+        ("/usr/bin/true", false),
+        ("/bin/echo other", false),
+        ("/bin/sh -c 'cat; exit 3'", false),
+    ] {
+        let status = timeout(
+            Duration::from_secs(20),
+            Command::new("/bin/sh")
+                .args(["-ec", &ssh_exchange(child, 2)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await??;
+        assert_eq!(status.success(), answers, "{child}");
+    }
+    Ok(())
+}
+
 async fn fresh_guest_ssh() -> Result<()> {
+    let exchange = ssh_exchange(
+        "/usr/bin/ssh -F ssh.conf -T -o BatchMode=yes openshell-demo.default",
+        12,
+    );
     shell(&format!(
         r#"
         cd "$HOME/tether-acceptance"
         export XDG_CONFIG_HOME="$PWD/config"
         PATH="{ROOT}:$PATH"
         {ROOT}/openshell -g tether-macos sandbox ssh-config demo > ssh.conf
-        /usr/bin/expect <<'EXPECT'
-set timeout 12
-spawn -noecho /usr/bin/ssh -F ssh.conf -T -o BatchMode=yes openshell-demo.default
-send "recovered\r"
-expect {{
-    "recovered" {{ exit 0 }}
-    timeout {{ exit 1 }}
-    eof {{ exit 2 }}
-}}
-EXPECT
+        {exchange}
     "#
     ))
     .await?;
