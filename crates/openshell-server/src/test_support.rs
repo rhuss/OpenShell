@@ -741,7 +741,8 @@ impl ComputeDriver for FakeComputeDriver {
 pub struct TetherGateway {
     sessions: Arc<SupervisorSessionRegistry>,
     supervisor: tokio::sync::mpsc::Receiver<openshell_core::proto::GatewayMessage>,
-    worker: JoinHandle<openshell_core::Result<()>>,
+    worker: JoinHandle<()>,
+    _shutdown: tokio::sync::watch::Sender<bool>,
     state: Arc<ServerState>,
 }
 
@@ -769,11 +770,6 @@ impl TetherGateway {
     ) -> anyhow::Result<Self> {
         use openshell_core::metadata::ObjectId;
 
-        let path = config
-            .tether_state_dir
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing tether state directory"))?;
-        let tether_store = openshell_tether::Store::open(path)?;
         let tls = config
             .tls
             .as_ref()
@@ -811,12 +807,10 @@ impl TetherGateway {
         ));
         state.tls_acceptor.store(Some(Arc::new(acceptor)));
         let (shutdown, rx) = tokio::sync::watch::channel(false);
-        let tether_state = state.clone();
-        let worker = tokio::spawn(async move {
-            let _shutdown = shutdown;
-            crate::tether::run_gateway(tether_state, tether_store, rx).await
-        });
+        let worker = crate::tether::spawn_gateway(&state, rx)?
+            .ok_or_else(|| anyhow::anyhow!("missing tether state directory"))?;
         Ok(Self {
+            _shutdown: shutdown,
             sessions,
             supervisor,
             worker,
