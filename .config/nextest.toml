@@ -10,7 +10,8 @@ failure-output = "immediate-final"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 # tether_recovery_trials runs about fifty forced disconnects, restarts and
-# simulated route changes against a loopback gateway.
+# simulated route changes against a loopback gateway. Other workspaces share
+# this file and reject a filter that names a package they do not have.
 [[profile.ci.overrides]]
-filter = "package(openshell-cli) and test(=tether_recovery_trials)"
+filter = "test(=tether_recovery_trials)"
 slow-timeout = { period = "60s", terminate-after = 4 }
