@@ -268,11 +268,7 @@ pub fn inspect_response(command: &Frame, record: Option<&Record>) -> Frame {
             status.side = Side::Laptop;
             status.state = Phase::Incomplete;
             status.peer_fingerprint = Some(enrollment.gateway_transport_leaf_digest);
-            status.expires_at = Some(if enrollment.committed() {
-                enrollment.credential_expires_at_ms
-            } else {
-                enrollment.expires_at_ms
-            });
+            status.expires_at = Some(enrollment.recovery_expires_at_ms());
         }
         Some(Record::Grant(grant)) => {
             frame.enrollment_id = Some(grant.enrollment_id);

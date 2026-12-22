@@ -236,6 +236,27 @@ impl EnrollmentRecord {
     pub fn committed(&self) -> bool {
         self.publication_phase == Phase::Committed
     }
+
+    /// Whether the gateway may hold a commitment for this enrollment.
+    ///
+    /// The laptop saves `Issued` before it reports that it is prepared, and
+    /// the gateway commits on that report. From then on a lost reply may have
+    /// been the commitment.
+    #[must_use]
+    pub fn possibly_committed(&self) -> bool {
+        matches!(self.publication_phase, Phase::Issued | Phase::Committed)
+    }
+
+    /// When this enrollment can no longer be finished: with its credential
+    /// once the gateway may have committed it, and with its invitation before.
+    #[must_use]
+    pub fn recovery_expires_at_ms(&self) -> i64 {
+        if self.possibly_committed() {
+            self.credential_expires_at_ms
+        } else {
+            self.expires_at_ms
+        }
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -593,6 +614,24 @@ mod tests {
         }
         for phase in [Phase::Prepared, Phase::Published, Phase::Active] {
             assert!(Record::Enrollment(enrollment(phase)).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn tether_recovery_deadline_follows_the_commitment() {
+        for (phase, possibly_committed) in [
+            (Phase::Claimed, false),
+            (Phase::Issued, true),
+            (Phase::Committed, true),
+        ] {
+            let mut enrollment = enrollment(phase);
+            enrollment.expires_at_ms = 1;
+            enrollment.credential_expires_at_ms = 2;
+            assert_eq!(enrollment.possibly_committed(), possibly_committed);
+            assert_eq!(
+                enrollment.recovery_expires_at_ms(),
+                if possibly_committed { 2 } else { 1 }
+            );
         }
     }
 

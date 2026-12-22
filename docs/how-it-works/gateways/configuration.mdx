@@ -39,7 +39,10 @@ only if `tether approve` displays the same fingerprint the laptop user reads out
 Enrollment creates a named laptop profile and starts the foreground listener.
 If enrollment stops before publication, run
 `openshell tether invite --resume --state-dir DIR` as the original laptop user
-with the saved enrollment state.
+with the saved enrollment state. The command waits for the gateway until the
+invitation expires. Once the laptop has received its credential, the gateway may
+have committed the enrollment without the laptop knowing, so the command then
+waits until that credential expires.
 
 The laptop listener always binds the `--listen` address it enrolled with. A
 laptop that moves between networks should enroll with
@@ -81,7 +84,9 @@ Before the gateway commits an enrollment, revoking it discards it on the
 laptop, and a new `openshell tether invite` replaces it once its invitation
 has expired. After the gateway commits, finish the enrollment by running
 `openshell tether invite --resume --state-dir DIR` while the gateway owner runs
-`openshell tether approve` again with the same invitation. Alternatively,
+`openshell tether approve` again with the same invitation, even if that has
+expired. If the approval reports an expired invitation, the gateway never
+committed, and the laptop needs a new invitation. Alternatively,
 revoke it: like any laptop-side withdrawal, it then waits for the gateway to
 reconnect to `openshell tether listen --state-dir DIR`. Once the dedicated
 credential expires, a new `openshell tether invite` replaces an enrollment that
