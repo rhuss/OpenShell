@@ -2,6 +2,7 @@
 
 //! Owner-visible gateway observations from the outbound worker.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -31,7 +32,9 @@ struct Observation {
     route: Option<RouteSnapshot>,
     live: Option<SessionObservation>,
     last_connected_at: Option<i64>,
-    failures: FailureLog,
+    /// Throttled per address, so that the address that ends a round is logged
+    /// with the time of the next attempt.
+    failures: HashMap<String, FailureLog>,
     connections: ConnectionEvents,
 }
 
@@ -160,6 +163,8 @@ impl GatewayDiagnostics {
             .lock()
             .unwrap()
             .failures
+            .entry(address.to_owned())
+            .or_default()
             .should_emit(failure, Instant::now())
         {
             tether_event(
@@ -315,6 +320,28 @@ mod tests {
             }
         }
         assert_eq!(retry.snapshot(), snapshot);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tether_every_failed_address_is_logged() {
+        let capture = OcsfCapture::default();
+        let _capture = capture.install();
+        let diagnostics = GatewayDiagnostics::default();
+        let pair = PairId([8; 16]);
+        // Both addresses time out in every round. Only the second one, which
+        // ends the round, carries the time of the next attempt.
+        for _ in 0..3 {
+            diagnostics.failed(pair, "home.example:443", FailureKind::Timeout, Some(1));
+            tokio::time::advance(Duration::from_secs(10)).await;
+            diagnostics.failed(pair, "office.example:443", FailureKind::Timeout, Some(2));
+            tokio::time::advance(Duration::from_mins(2)).await;
+        }
+        let events = capture.json_events();
+        let logged: Vec<_> = events
+            .iter()
+            .map(|event| event["dst_endpoint"]["domain"].as_str().unwrap())
+            .collect();
+        assert_eq!(logged, ["home.example", "office.example"].repeat(3));
     }
 
     #[test]

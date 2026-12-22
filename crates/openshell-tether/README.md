@@ -20,9 +20,9 @@ bounded HTTP/2 streams. Public gateway RPCs stay on the existing gRPC API.
   confirms. The record exposes the withdrawn credential's expiry, after which
   the owner may drop that obligation, and a new gateway approval replaces it.
   The laptop drops it at that expiry, since the gateway never dials an expired
-  pairing. A grant or laptop enrollment that the gateway never committed, and
-  a laptop pairing or enrollment whose credential already expired, is
-  withdrawn without delivery.
+  pairing. A grant that the gateway never committed, a laptop enrollment that
+  the laptop does not know to be committed, and a laptop pairing or enrollment
+  whose credential already expired are withdrawn without delivery.
 
 Gateway and laptop control state belongs to the corresponding service owner.
 See [gateway configuration](../../docs/how-it-works/gateways/configuration.mdx#gateway-tether-state)
