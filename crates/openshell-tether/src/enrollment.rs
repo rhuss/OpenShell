@@ -13,7 +13,7 @@ use crate::revocation::{RevocationError, abandon_expired_laptop_delivery, withdr
 use crate::state::{
     EnrollmentRecord, InvitationRecord, Record, StateError, StoredTransportIdentity,
 };
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::transport::{Channel, TransportIdentity};
 use crate::wire::{Frame, MAX_RECORD_BYTES, Operation, Phase, RevocationStatus, Side, WireError};
 
@@ -44,7 +44,7 @@ pub enum EnrollmentError {
     )]
     WithdrawalPending,
     #[error(transparent)]
-    Store(#[from] crate::store::StoreError),
+    Store(#[from] StoreError),
     #[error(transparent)]
     State(#[from] StateError),
     #[error(transparent)]
@@ -255,6 +255,9 @@ fn invite_at(
 }
 
 /// Verify a one-use claim and durably save the complete claimed enrollment.
+///
+/// [`StoreError::NotDurable`] means that the claim is saved and can resume,
+/// but must not be acknowledged yet.
 pub fn claim(
     store: &mut Store,
     request: &Frame,
@@ -328,7 +331,13 @@ pub fn claim(
         commit_receipt: [0; 32],
     };
     let expected = store.generation()?;
-    store.commit(expected, &Record::Enrollment(enrollment.clone()))?;
+    match store.commit(expected, &Record::Enrollment(enrollment.clone())) {
+        // The claim is installed. Finish saving it before it is acknowledged.
+        Err(StoreError::NotDurable(_)) => store.sync()?,
+        result => {
+            result?;
+        }
+    }
     Ok(enrollment)
 }
 

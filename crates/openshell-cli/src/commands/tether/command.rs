@@ -16,8 +16,9 @@ use openshell_tether::store::Store;
 use openshell_tether::wire::{Frame, Operation, Phase, RevocationStatus, Side};
 use tokio::signal::unix::{SignalKind, signal};
 
-use super::enroll::{FreshInvite, InviteMode, discard_staging_key, enroll_laptop};
+use super::enroll::{FreshInvite, InviteMode, enroll_laptop};
 use super::listener::run_listener;
+use super::staging::discard_revoked;
 use super::status::{self, TetherStatusOutput, fingerprint};
 
 #[derive(Debug, Subcommand)]
@@ -310,10 +311,7 @@ async fn revoke(directory: &Path) -> Result<()> {
                 "Local tether access closed. Withdrawal pending gateway confirmation. Keep openshell tether listen --state-dir DIR running until the gateway reconnects. After {expiry}, openshell tether invite can enroll again."
             ))
         }
-        (side, RevocationStatus::Pending | RevocationStatus::Confirmed) => {
-            if side == Side::Laptop {
-                discard_staging_key(directory);
-            }
+        (_, RevocationStatus::Pending | RevocationStatus::Confirmed) => {
             println!("Tether pairing revoked.");
             Ok(())
         }
@@ -354,6 +352,7 @@ async fn revoke_local(directory: &Path) -> Result<Frame> {
         {
             return Err(miette!("tether revocation declined"));
         }
+        discard_revoked(directory)?;
     }
     let response = owner_request(
         directory,

@@ -37,6 +37,10 @@ pub enum StoreError {
     MalformedState,
     #[error("tether state generation conflict")]
     Conflict,
+    /// The new record replaced the old one, but a crash may still undo that
+    /// until [`Store::sync`] succeeds.
+    #[error("tether state was replaced but could not be made durable: {0}")]
+    NotDurable(#[source] std::io::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -70,7 +74,8 @@ pub(crate) enum CrashStage {
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 impl Store {
-    pub(crate) fn directory(&self) -> &Path {
+    #[must_use]
+    pub fn directory(&self) -> &Path {
         &self.directory
     }
 
@@ -116,6 +121,10 @@ impl Store {
         Ok(self.read_stored()?.map(|stored| stored.generation))
     }
 
+    /// Replace the saved record after checking its generation and transition.
+    ///
+    /// [`StoreError::NotDurable`] reports a record that is already installed.
+    /// Every other error leaves the previous record in place.
     pub fn commit(&mut self, expected: Option<Generation>, next: &Record) -> Result<Generation> {
         if self.pending_withdrawal.is_some() {
             return Err(StoreError::Conflict);
@@ -124,6 +133,11 @@ impl Store {
         let (generation, bytes) = self.prepare_commit(expected, next)?;
         self.write_stored(&bytes)?;
         Ok(generation)
+    }
+
+    /// Finish making the installed record durable.
+    pub fn sync(&self) -> Result<()> {
+        sync_directory(&self.directory)
     }
 
     pub(crate) fn stage_withdrawal(&mut self, next: RevocationRecord) -> Result<()> {
@@ -145,7 +159,7 @@ impl Store {
         }
         if current.record == terminal {
             // A previous rename may have succeeded before directory sync failed.
-            File::open(&self.directory)?.sync_all()?;
+            self.sync()?;
         } else {
             let (_, bytes) = self.prepare_commit(Some(expected), &terminal)?;
             self.write_stored(&bytes)?;
@@ -300,6 +314,12 @@ fn validate_private_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sync_directory(directory: &Path) -> Result<()> {
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(StoreError::NotDurable)
+}
+
 fn write_temporary_then_rename(
     temporary: &Path,
     destination: &Path,
@@ -314,8 +334,7 @@ fn write_temporary_then_rename(
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(temporary, destination)?;
-    File::open(directory)?.sync_all()?;
-    Ok(())
+    sync_directory(directory)
 }
 
 #[cfg(test)]
@@ -426,6 +445,24 @@ mod tests {
                     assert_eq!(observed, next);
                 }
             }
+        }
+    }
+
+    /// Pairings outlive the binary that saved them. Each line is a complete
+    /// state file; add lines for new formats and never change existing ones.
+    #[test]
+    fn tether_saved_state_stays_readable() {
+        for line in include_str!("../testdata/state-v1.jsonl").lines() {
+            let directory = owner_tempdir();
+            let path = directory.path().join(STATE_FILE);
+            std::fs::write(&path, line).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            let saved = store.read_stored().unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(&saved).unwrap(),
+                serde_json::from_str::<serde_json::Value>(line).unwrap()
+            );
         }
     }
 
