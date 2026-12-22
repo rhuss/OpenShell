@@ -88,13 +88,18 @@ struct InvitationFile {
 /// Read the bounded invitation export supplied by the gateway owner.
 pub fn read_invitation(path: &Path) -> Result<(InvitationRecord, [u8; 32])> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
 
-    if !std::fs::metadata(path)?.is_file() {
+    // Check the opened file, without blocking on one that is not regular.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(EnrollmentError::Protocol);
     }
     let mut contents = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_RECORD_BYTES as u64 + 1)
+    file.take(MAX_RECORD_BYTES as u64 + 1)
         .read_to_end(&mut contents)?;
     if contents.len() > MAX_RECORD_BYTES {
         return Err(EnrollmentError::Protocol);
@@ -154,7 +159,7 @@ pub struct GrantPayload {
 /// Check that a fresh invitation may replace the saved laptop state.
 ///
 /// A fresh invitation replaces no state, an unclaimed invitation, an
-/// enrollment the gateway never committed whose invitation expired by
+/// enrollment not known to be committed whose invitation expired by
 /// `now_ms`, or a withdrawn laptop pairing with nothing left to deliver.
 /// A committed enrollment and a laptop withdrawal still owed to the gateway
 /// are replaceable once their dedicated credential expired by `now_ms`,
@@ -725,31 +730,46 @@ mod tests {
         let output = directory.path().join("invitation.json");
         let invitation = invite(&mut store, &output, [7; 32]).unwrap();
         let secret = invitation_secret(&output);
-        let request = claim_frame(invitation.record.invitation_id, secret, PairId([9; 16]));
         drop(store);
 
-        let transport = invitation.transport;
-        let successful_claims = (0..2)
-            .map(|_| {
-                let state_dir = state_dir.clone();
-                let request = request.clone();
-                let local = local(&transport);
-                std::thread::spawn(move || {
-                    let mut store = Store::open(&state_dir)?;
-                    claim(
-                        &mut store,
-                        &request,
-                        invitation.record.expires_at_ms - 1,
-                        local,
-                    )
+        // Two gateways present the same invitation at the same time.
+        let start = std::sync::Barrier::new(2);
+        let claims: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = [PairId([9; 16]), PairId([10; 16])]
+                .into_iter()
+                .map(|pairing_id| {
+                    let request = claim_frame(invitation.record.invitation_id, secret, pairing_id);
+                    let local = local(&invitation.transport);
+                    let (start, state_dir) = (&start, &state_dir);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut store = loop {
+                            match Store::open(state_dir) {
+                                Err(StoreError::AlreadyLocked) => std::thread::yield_now(),
+                                result => break result.unwrap(),
+                            }
+                        };
+                        let now_ms = invitation.record.expires_at_ms - 1;
+                        claim(&mut store, &request, now_ms, local)
+                    })
                 })
-            })
-            .flat_map(|result| result.join().expect("claim thread"))
-            .count();
-        assert_eq!(successful_claims, 1);
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        let accepted: Vec<_> = claims.iter().flatten().collect();
+        assert_eq!(accepted.len(), 1);
+        assert!(
+            claims
+                .iter()
+                .any(|claim| matches!(claim, Err(EnrollmentError::Protocol)))
+        );
 
         let store = Store::open(&state_dir).unwrap();
-        assert!(matches!(store.read().unwrap(), Some(Record::Enrollment(_))));
+        assert!(matches!(store.read().unwrap(),
+            Some(Record::Enrollment(saved)) if saved == *accepted[0]));
     }
 
     #[tokio::test]

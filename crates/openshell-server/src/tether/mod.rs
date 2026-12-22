@@ -86,6 +86,9 @@ async fn run_gateway(
     );
 }
 
+/// How often the worker looks at the clock again once a grant expired.
+const EXPIRY_RECHECK: Duration = Duration::from_secs(30);
+
 /// The current Unix time in milliseconds.
 fn now_ms() -> Result<i64> {
     utc_now_ms().ok_or_else(|| Error::config("system time is out of range"))
@@ -126,6 +129,12 @@ impl Dialer {
 
     fn serves(&self, grant: &GrantRecord) -> bool {
         same_grant(&self.grant, grant) && self.grant.addresses == grant.addresses
+    }
+
+    /// Start over at the first address, without the backoff of earlier failures.
+    fn restart(&mut self) {
+        self.retry.restart();
+        self.outcome = AttemptOutcome::Disconnected;
     }
 
     /// Record the end of an activated session that lasted `lasted`.
@@ -455,6 +464,9 @@ impl GatewayWorker {
         let mut changes = self.changes.subscribe();
         let mut sessions = Sessions::default();
         let mut dialer: Option<Dialer> = None;
+        let mut expired = None;
+        // Failures are retried every second but logged less often.
+        let mut state_failures = FailureLog::default();
         while !*shutdown.borrow() {
             changes.borrow_and_update();
             let current = {
@@ -464,10 +476,14 @@ impl GatewayWorker {
             match current {
                 Ok(Some(Record::Grant(grant))) if is_dialable(&grant) => {
                     if utc_now_ms().is_some_and(|now| now >= grant.expires_at_ms) {
-                        tether_event(grant.pairing_id, TetherEvent::Expired);
+                        if expired.replace(grant.pairing_id) != Some(grant.pairing_id) {
+                            tether_event(grant.pairing_id, TetherEvent::Expired);
+                        }
+                        // A clock that was wrong at startup may be corrected.
                         tokio::select! {
                             () = wait_for_shutdown(&mut shutdown) => return,
                             _ = changes.changed() => continue,
+                            () = tokio::time::sleep(EXPIRY_RECHECK) => continue,
                         }
                     }
                     match Routes::parse(&grant.addresses) {
@@ -491,7 +507,12 @@ impl GatewayWorker {
                             dialer = Some(current);
                             continue;
                         }
-                        Err(error) => tracing::warn!(%error, "invalid tether routes"),
+                        Err(error) => {
+                            if state_failures.should_emit(FailureKind::LocalControl, Instant::now())
+                            {
+                                tracing::warn!(%error, "invalid tether routes");
+                            }
+                        }
                     }
                 }
                 Ok(Some(Record::Revocation(revoked))) if revoked.control.is_some() => {
@@ -500,7 +521,12 @@ impl GatewayWorker {
                         .await
                     {
                         Ok(()) => continue,
-                        Err(error) => tracing::warn!(%error, "tether withdrawal delivery failed"),
+                        Err(error) => {
+                            if state_failures.should_emit(FailureKind::Interrupted, Instant::now())
+                            {
+                                tracing::warn!(%error, "tether withdrawal delivery failed");
+                            }
+                        }
                     }
                 }
                 Ok(_) => {
@@ -509,7 +535,11 @@ impl GatewayWorker {
                         _ = changes.changed() => continue,
                     }
                 }
-                Err(error) => tracing::warn!(%error, "failed to read the current tether grant"),
+                Err(error) => {
+                    if state_failures.should_emit(FailureKind::Internal, Instant::now()) {
+                        tracing::warn!(%error, "failed to read or save the tether state");
+                    }
+                }
             }
             tokio::select! {
                 () = wait_for_shutdown(&mut shutdown) => return,
@@ -544,7 +574,12 @@ impl GatewayWorker {
             let result = tokio::select! {
                 biased;
                 () = wait_for_shutdown(shutdown) => return Ok(()),
-                _ = changes.changed() => return Ok(()),
+                _ = changes.changed() => {
+                    // The owner acted on this pairing, so the laptop may be
+                    // reachable again: an approval may just have published it.
+                    dialer.restart();
+                    return Ok(());
+                }
                 () = &mut expiry => return Ok(()),
                 result = async {
                     tokio::time::sleep(delay).await;
@@ -883,6 +918,9 @@ impl GatewayWorker {
         let (mut stream, proof) = first_control(&mut session).await?;
         let confirmed =
             record_confirmation(&mut *self.store.lock().await, &proof).map_err(rejected)?;
+        if revoked.status == RevocationStatus::Pending {
+            tether_event(revoked.pairing_id, TetherEvent::WithdrawalConfirmed);
+        }
         write_frame(&mut stream, &confirmed.frame(Operation::RevokeAcknowledged)).await?;
         stream.shutdown().await.map_err(frame_io)?;
         // The laptop waits until it reads this reply. Keep the control identity
@@ -961,7 +999,18 @@ impl GatewayWorker {
                                 && matches!(current.phase, Phase::Published | Phase::Active)
                                 && *self.withdrawn.borrow() != Some(grant.pairing_id) => current,
                         Ok(_) => break Ok(()),
-                        Err(error) => break Err(error),
+                        // Refuse this client only. A withdrawal ends the
+                        // session without reading the state again.
+                        Err(error) => {
+                            let due = client_failures
+                                .lock()
+                                .unwrap()
+                                .should_emit(FailureKind::Internal, Instant::now());
+                            if due {
+                                tracing::warn!(%error, "tether client refused");
+                            }
+                            continue;
+                        }
                     };
                     let state = self.state.clone();
                     let grant = if current.generation == grant.generation {

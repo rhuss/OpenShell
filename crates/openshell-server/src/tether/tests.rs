@@ -466,6 +466,54 @@ async fn tether_route_change() {
 }
 
 #[tokio::test]
+async fn tether_owner_change_restarts_the_schedule() {
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let worker = Worker::start(directory.path()).await;
+
+    // The only route fails, so the worker waits at least five seconds.
+    drop(bounded(laptop.listener.accept()).await.unwrap());
+    wait_for_state(directory.path(), Phase::Retrying).await;
+
+    // The owner confirms the same route. The worker tries it at once instead
+    // of counting the failed attempt a second time.
+    let update = Frame {
+        data: Some(
+            serde_json::to_vec(&AddressUpdateRequest {
+                addresses: laptop.grant.addresses.clone(),
+            })
+            .unwrap(),
+        ),
+        ..frame(Operation::AddressUpdate)
+    };
+    let updated = bounded(request(directory.path(), update)).await.unwrap();
+    assert_eq!(updated.operation, Operation::StatusResponse);
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), laptop.listener.accept())
+            .await
+            .expect("the owner change did not end the retry wait")
+            .unwrap(),
+    );
+
+    // The next failure waits on the first step of a new schedule.
+    let wait = bounded(async {
+        loop {
+            let route = status(directory.path()).await.status.unwrap();
+            let wait = route.next_attempt_at.unwrap() - now_ms().unwrap();
+            // An attempt in progress has no wait left.
+            if wait > 1_000 {
+                break wait;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(wait <= 6_000, "{wait}");
+    worker.stop().await;
+}
+
+#[tokio::test]
 async fn tether_owner_socket_waits_in_non_dialable_states() {
     let laptop = Laptop::new().await;
     let mut pending = laptop.grant.clone();
@@ -556,6 +604,13 @@ impl ApprovalGateway {
 
     /// Start with the grant that `saved` derives from the user approval.
     async fn start_with(saved: impl FnOnce(identity::Approval) -> Option<GrantRecord>) -> Self {
+        Self::start_configured(saved, |_| {}).await
+    }
+
+    async fn start_configured(
+        saved: impl FnOnce(identity::Approval) -> Option<GrantRecord>,
+        configure: impl FnOnce(&mut openshell_core::Config),
+    ) -> Self {
         let directory = owner_tempdir();
         let (pki, mut config, user_cert, server_ca, _) = identity::tests::fixture();
         config.tether_state_dir = Some(directory.path().to_path_buf());
@@ -563,6 +618,7 @@ impl ApprovalGateway {
         if let Some(grant) = saved(approval) {
             commit_grant(directory.path(), &grant);
         }
+        configure(&mut config);
         let tls = config.tls.as_ref().unwrap();
         let acceptor = crate::TlsAcceptor::from_files(
             &tls.cert_path,
@@ -971,6 +1027,8 @@ async fn lossy_route(laptop: &TcpListener) -> (String, watch::Sender<bool>) {
 
 #[tokio::test]
 async fn tether_lost_final_withdrawal_reply_is_repeated() {
+    let capture = openshell_ocsf::test_support::OcsfCapture::default();
+    let _capture = capture.install();
     let mut laptop = Laptop::new().await;
     let (address, lost) = lossy_route(&laptop.listener).await;
     laptop.grant.addresses = vec![address];
@@ -1027,6 +1085,14 @@ async fn tether_lost_final_withdrawal_reply_is_repeated() {
         "the gateway kept dialing after the final reply arrived"
     );
     worker.stop().await;
+    // The gateway log shows the withdrawal and its delivery once each.
+    let states: Vec<_> = capture
+        .json_events()
+        .iter()
+        .filter_map(|event| event["state"].as_str().map(str::to_owned))
+        .filter(|state| state.contains("revoked") || state.contains("withdrawal"))
+        .collect();
+    assert_eq!(states, ["tether_revoked", "tether_withdrawal_confirmed"]);
     let Some(Record::Revocation(saved)) = Store::open(directory.path()).unwrap().read().unwrap()
     else {
         panic!("withdrawal record missing");
@@ -1090,6 +1156,38 @@ async fn tether_expired_grant_is_not_dialed() {
             .await
             .is_err()
     );
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn tether_unreadable_state_refuses_only_new_clients() {
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let worker = Worker::start(directory.path()).await;
+    let peer = laptop.session().await;
+    bounded(peer.control(laptop.published())).await.unwrap();
+
+    // The state cannot be read for a moment, as without free descriptors.
+    let state = directory.path().join("state.json");
+    let mode = |mode| {
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o644);
+    let mut refused = peer.client().await.unwrap();
+    assert!(!matches!(bounded(refused.read(&mut [0])).await, Ok(1)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), peer.closed())
+            .await
+            .is_err(),
+        "the session ended with its healthy clients"
+    );
+    mode(0o600);
+    assert_eq!(
+        status(directory.path()).await.status.unwrap().state,
+        Phase::Connected
+    );
+    peer.shutdown().await;
     worker.stop().await;
 }
 
@@ -1166,6 +1264,63 @@ async fn tether_approval_rejects_changed_and_concurrent_requests() {
     );
     gateway.worker.stop().await;
     assert!(bounded(first).await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn tether_approval_requires_mtls_users() {
+    let oidc_only = |config: &mut openshell_core::Config| {
+        config.mtls_auth.enabled = false;
+        config.oidc = Some(openshell_core::OidcConfig {
+            issuer: "https://issuer.example.com".into(),
+            ca_bundle: None,
+            dangerously_allow_insecure_http: false,
+            jwks_allowed_origins: Vec::new(),
+            audience: "openshell".into(),
+            jwks_ttl_secs: 3600,
+            roles_claim: "roles".into(),
+            admin_role: "openshell-admin".into(),
+            user_role: "openshell-user".into(),
+            scopes_claim: String::new(),
+        });
+    };
+    let unauthenticated = |config: &mut openshell_core::Config| {
+        config.auth.allow_unauthenticated_users = true;
+    };
+    let modes: [fn(&mut openshell_core::Config); 2] = [oidc_only, unauthenticated];
+    for configure in modes {
+        let gateway = ApprovalGateway::start_configured(|_| None, configure).await;
+        let laptop_dir = owner_tempdir();
+        let invitation_path = laptop_dir.path().join("invitation.json");
+        invite(
+            &mut Store::open(laptop_dir.path()).unwrap(),
+            &invitation_path,
+            [3; 32],
+        )
+        .unwrap();
+        let laptop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = vec![laptop.local_addr().unwrap().to_string()];
+        for operation in [Operation::ApprovalPreview, Operation::Approve] {
+            let refused = Frame {
+                operation,
+                receipt: Some([1; 32]),
+                ..gateway.approval(&invitation_path, addresses.clone())
+            };
+            let reply = bounded(request(gateway.path(), refused)).await.unwrap();
+            assert_eq!(reply.operation, Operation::Error);
+            let message = reply.message.unwrap();
+            assert!(message.contains("mTLS user authentication"), "{message}");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), laptop.accept())
+                .await
+                .is_err()
+        );
+        let directory = gateway.directory;
+        gateway.worker.stop().await;
+        let store = Store::open(directory.path()).unwrap();
+        assert!(store.read().unwrap().is_none());
+        assert!(store.attempt().unwrap().is_none());
+    }
 }
 
 #[tokio::test]

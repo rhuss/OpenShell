@@ -78,7 +78,7 @@ fn enrollment_grant(
             Ok(Some(grant))
         }
         Some(_) => Err(Error::config(
-            "tether state already contains another pairing or enrollment",
+            "tether state already contains another pairing or enrollment; revoke it with openshell tether revoke first",
         )),
     }
 }

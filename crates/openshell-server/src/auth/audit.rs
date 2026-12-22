@@ -93,6 +93,8 @@ pub enum TetherEvent<'a> {
         grant: &'a openshell_tether::state::GrantRecord,
         initiator: openshell_tether::Side,
     },
+    /// The laptop confirmed that it received the withdrawal.
+    WithdrawalConfirmed,
     /// The dedicated credential expired.
     Expired,
     /// The withdrawn credential expired before the laptop confirmed the
@@ -175,6 +177,9 @@ pub fn tether_event(pair: PairId, event: TetherEvent<'_>) {
                     },
                 )
                 .build()
+        }
+        TetherEvent::WithdrawalConfirmed => {
+            lifecycle(StateId::Disabled, "tether_withdrawal_confirmed").build()
         }
         TetherEvent::Expired => lifecycle(StateId::Disabled, "tether_expired").build(),
         TetherEvent::DeliveryAbandoned => {

@@ -135,6 +135,54 @@ async fn forward(
     Ok((send, response.into_inner()))
 }
 
+/// Send what the tether must not carry through the gateway's own admission:
+/// plaintext browser traffic, and requests other than user gRPC calls.
+async fn refuse_browser_traffic(local: SocketAddr, paired: &Endpoint) -> Result<()> {
+    use tower::ServiceExt as _;
+
+    let mut browser = openshell_core::net::connect_tcp_nodelay_best_effort(local).await?;
+    browser
+        .write_all(b"GET / HTTP/1.1\r\nHost: demo.openshell.localhost\r\n\r\n")
+        .await?;
+    let mut answer = Vec::new();
+    // The gateway may reset the stream after its TLS alert.
+    let _ = timeout(Duration::from_secs(5), browser.read_to_end(&mut answer)).await?;
+    assert!(
+        !answer.windows(5).any(|bytes| bytes == b"HTTP/"),
+        "{answer:?}"
+    );
+
+    for (method, path, content_type) in [
+        (http::Method::GET, "/", None),
+        (http::Method::GET, "/_ws_tunnel", None),
+        (
+            http::Method::POST,
+            "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+            Some("application/grpc"),
+        ),
+    ] {
+        let mut request = http::Request::builder().method(method).uri(path);
+        if let Some(content_type) = content_type {
+            request = request.header(http::header::CONTENT_TYPE, content_type);
+        }
+        let response = paired
+            .connect()
+            .await?
+            .oneshot(request.body(tonic::body::Body::empty())?)
+            .await?;
+        let refused = i32::from(tonic::Code::PermissionDenied).to_string();
+        assert_eq!(
+            response
+                .headers()
+                .get("grpc-status")
+                .and_then(|status| status.to_str().ok()),
+            Some(refused.as_str()),
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
 async fn tcp_bridge(listener: TcpListener, session: Arc<Session>) -> Result<()> {
     let mut clients = JoinSet::new();
     loop {
@@ -259,7 +307,8 @@ async fn exercise_pairing(enforce_roles: bool) -> Result<()> {
     let ack = timeout(Duration::from_secs(5), session.control(publication.clone())).await??;
     assert_eq!(ack.operation, Operation::PublicationAcknowledged);
     let local = TcpListener::bind("127.0.0.1:0").await?;
-    let paired = client_endpoint(local.local_addr()?, &ca, dedicated_pem, &dedicated_key)?;
+    let local_addr = local.local_addr()?;
+    let paired = client_endpoint(local_addr, &ca, dedicated_pem, &dedicated_key)?;
     let bridge = tokio::spawn(tcp_bridge(local, session.clone()));
     let mut pair = OpenShellClient::new(paired.connect().await?);
     if enforce_roles {
@@ -288,6 +337,7 @@ async fn exercise_pairing(enforce_roles: bool) -> Result<()> {
 
     direct.list_sandboxes(list_request()).await?;
     pair.list_sandboxes(list_request()).await?;
+    refuse_browser_traffic(local_addr, &paired).await?;
     let evidence = dir.path().join("alice.crt");
     let hidden_evidence = dir.path().join("alice.saved.crt");
     std::fs::rename(&evidence, &hidden_evidence)?;
@@ -300,8 +350,19 @@ async fn exercise_pairing(enforce_roles: bool) -> Result<()> {
         }
     })
     .await;
+    // The next command learns that the gateway refused the user, which a
+    // dropped connection would not tell apart from a lost tether.
+    let refused = match paired.connect().await {
+        Ok(channel) => OpenShellClient::new(channel)
+            .list_sandboxes(list_request())
+            .await
+            .err()
+            .map(|status| status.code()),
+        Err(_) => None,
+    };
     std::fs::rename(hidden_evidence, evidence)?;
     invalidated?;
+    assert_eq!(refused, Some(tonic::Code::Unauthenticated));
     let mut pair = OpenShellClient::new(paired.connect().await?);
     pair.list_sandboxes(list_request()).await?;
 

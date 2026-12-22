@@ -25,6 +25,8 @@ const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const STATE_FILE: &str = "state.json";
 const ATTEMPT_FILE: &str = "enrollment-attempt.json";
 const LOCK_FILE: &str = ".lock";
+const TEMPORARY_PREFIX: &str = ".state.json.";
+const TEMPORARY_SUFFIX: &str = ".tmp";
 
 type Result<T, E = StoreError> = std::result::Result<T, E>;
 
@@ -92,6 +94,13 @@ impl Store {
         validate_owner_only_dir(path).map_err(directory_error)
     }
 
+    /// Open a state directory that must already exist.
+    pub fn open_existing(directory: &Path) -> Result<Self> {
+        Self::validate_existing_directory(directory)?;
+        Self::open(directory)
+    }
+
+    /// Open a state directory, creating it if it does not exist.
     pub fn open(directory: &Path) -> Result<Self> {
         validate_owner_only_dir_path(directory).map_err(directory_error)?;
         create_or_validate_directory(directory)?;
@@ -106,6 +115,7 @@ impl Store {
         validate_private_file(&lock_path)?;
         flock(&lock, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| StoreError::AlreadyLocked)?;
+        remove_abandoned_files(directory);
         let store = Self {
             directory: directory.to_path_buf(),
             _lock: lock,
@@ -312,8 +322,10 @@ impl Store {
 
     fn temporary_path(&self) -> PathBuf {
         let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        self.directory
-            .join(format!(".state.json.{}.{}.tmp", process::id(), sequence))
+        self.directory.join(format!(
+            "{TEMPORARY_PREFIX}{}.{sequence}{TEMPORARY_SUFFIX}",
+            process::id()
+        ))
     }
 }
 
@@ -325,6 +337,19 @@ fn create_or_validate_directory(directory: &Path) -> Result<()> {
             validate_owner_only_dir(directory).map_err(directory_error)
         }
         result => result.map_err(directory_error),
+    }
+}
+
+/// Remove temporary files of an owner that stopped while saving. The caller
+/// holds the directory lock, so no other owner is writing one. A file that
+/// cannot be removed does not make the saved state unusable.
+fn remove_abandoned_files(directory: &Path) {
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(|name| {
+            name.starts_with(TEMPORARY_PREFIX) && name.ends_with(TEMPORARY_SUFFIX)
+        }) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -497,6 +522,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A process that stopped while saving leaves its temporary file, which
+    /// holds key material. The next owner may have the same process ID, as in
+    /// a container.
+    #[test]
+    fn tether_interrupted_write_leaves_nothing_behind() {
+        let directory = owner_tempdir();
+        let abandoned: Vec<_> = (0..64)
+            .map(|offset| {
+                let sequence = TEMPORARY_SEQUENCE.load(Ordering::Relaxed) + offset;
+                directory
+                    .path()
+                    .join(format!(".state.json.{}.{sequence}.tmp", process::id()))
+            })
+            .collect();
+        for path in &abandoned {
+            std::fs::write(path, "private key").unwrap();
+        }
+        let unrelated = directory.path().join("notes.tmp");
+        std::fs::write(&unrelated, "").unwrap();
+
+        let mut store = Store::open(directory.path()).unwrap();
+        store.commit(None, &invitation()).unwrap();
+        assert!(abandoned.iter().all(|path| !path.exists()));
+        assert!(unrelated.exists());
     }
 
     /// Pairings outlive the binary that saved them. Each line is a complete

@@ -142,9 +142,15 @@ pub(super) async fn serve_client(
     });
     let validity_check = {
         let check = check.clone();
+        // Every request checks the evidence itself. A new stream stays open
+        // for one interval, so that a request on it is refused with a status
+        // and an audit event instead of a dropped connection.
         async move {
-            while check().await.is_some() {
+            loop {
                 tokio::time::sleep(EVIDENCE_REUSE).await;
+                if check().await.is_none() {
+                    break;
+                }
             }
         }
     };
