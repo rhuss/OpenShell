@@ -1408,22 +1408,7 @@ pub(crate) async fn run_server(
     state.tls_acceptor.store(tls_acceptor.clone().map(Arc::new));
 
     #[cfg(unix)]
-    let tether_worker = if let Some(tether_state_dir) = config.tether_state_dir.clone() {
-        let tether_store = openshell_tether::Store::open(&tether_state_dir).map_err(|error| {
-            Error::config(format!("failed to open tether state directory: {error}"))
-        })?;
-        let tether_state = state.clone();
-        let tether_shutdown = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            if let Err(error) =
-                tether::run_gateway(tether_state, tether_store, tether_shutdown).await
-            {
-                error!(error = %error, "gateway tether worker failed");
-            }
-        }))
-    } else {
-        None
-    };
+    let tether_worker = tether::spawn_gateway(&state, shutdown_rx.clone())?;
 
     let enable_loopback_service_http = config.service_routing.enable_loopback_service_http;
     let listener_task = tokio::spawn(serve_gateway_listener(

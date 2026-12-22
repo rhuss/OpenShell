@@ -1723,10 +1723,14 @@ pub fn validate_owner_only_dir(path: &Path) -> Result<(), OwnerOnlyDirError> {
     Ok(())
 }
 
+/// Name of the owner control socket inside a tether state directory.
+pub const TETHER_CONTROL_SOCKET: &str = "control.sock";
+
 /// Validate the gateway tether state directory without creating anything.
 ///
 /// Tethering is disabled when `path` is `None`. A set directory must pass
-/// [`validate_owner_only_dir`]. This is deliberately read-only so package
+/// [`validate_owner_only_dir`] and leave room for the path of its control
+/// socket, which the operating system limits. This is deliberately read-only so package
 /// preflight can validate operator provisioning without reserving sockets or
 /// writing state.
 pub fn validate_tether_state_dir(path: Option<&Path>) -> crate::Result<()> {
@@ -1751,7 +1755,14 @@ pub fn validate_tether_state_dir(path: Option<&Path>) -> crate::Result<()> {
 
     #[cfg(unix)]
     {
-        validate_owner_only_dir(path).map_err(error)
+        validate_owner_only_dir(path).map_err(error)?;
+        let socket = path.join(TETHER_CONTROL_SOCKET);
+        std::os::unix::net::SocketAddr::from_pathname(socket).map_err(|_| {
+            crate::Error::config(
+                "gateway tether state_dir is too long for its control socket; use a shorter path",
+            )
+        })?;
+        Ok(())
     }
 
     #[cfg(not(unix))]
@@ -2545,6 +2556,17 @@ mod tests {
             Err(super::OwnerOnlyDirError::Mode)
         ));
         assert!(super::validate_tether_state_dir(Some(&permissive)).is_err());
+
+        // The directory itself is fine, but its control socket path is not.
+        let long = parent.path().join("t".repeat(110));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&long)
+            .unwrap();
+        super::validate_owner_only_dir(&long).unwrap();
+        let error = super::validate_tether_state_dir(Some(&long)).unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
+        assert!(std::fs::read_dir(&long).unwrap().next().is_none());
 
         let linked = parent.path().join("linked");
         std::os::unix::fs::symlink(&valid, &linked).unwrap();
