@@ -158,7 +158,7 @@ async fn reject_early_client(peer: &Session, grant: &GrantRecord) {
 /// A running gateway worker over the tether state in `path`.
 struct Worker {
     shutdown: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<Result<()>>,
+    task: JoinHandle<()>,
 }
 
 impl Worker {
@@ -166,14 +166,14 @@ impl Worker {
         let mut state = test_server_state().await;
         Arc::get_mut(&mut state).unwrap().config.tether_state_dir = Some(path.to_path_buf());
         let (shutdown, rx) = watch::channel(false);
-        let task = tokio::spawn(run_gateway(state, Store::open(path).unwrap(), rx));
+        let task = spawn_gateway(&state, rx).unwrap().unwrap();
         wait_for_owner(path).await;
         Self { shutdown, task }
     }
 
     async fn stop(self) {
         self.shutdown.send(true).unwrap();
-        bounded(self.task).await.unwrap().unwrap();
+        bounded(self.task).await.unwrap();
     }
 }
 
@@ -299,15 +299,10 @@ async fn tether_pending_control() {
 async fn tether_opt_in() {
     let laptop = Laptop::new().await;
     let directory = owner_tempdir();
-    let mut store = Store::open(directory.path()).unwrap();
-    store
-        .commit(None, &Record::Grant(laptop.grant.clone()))
-        .unwrap();
+    commit_grant(directory.path(), &laptop.grant);
     let state = test_server_state().await;
     let (_shutdown, shutdown_rx) = watch::channel(false);
-    run_gateway(state.clone(), store, shutdown_rx.clone())
-        .await
-        .unwrap();
+    assert!(spawn_gateway(&state, shutdown_rx).unwrap().is_none());
 
     assert!(!directory.path().join("control.sock").exists());
     assert!(
@@ -318,13 +313,30 @@ async fn tether_opt_in() {
 }
 
 #[tokio::test]
+async fn tether_control_socket_failure_stops_startup() {
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let socket = directory.path().join("control.sock");
+    std::fs::write(&socket, "not a socket").unwrap();
+    let mut state = test_server_state().await;
+    Arc::get_mut(&mut state).unwrap().config.tether_state_dir =
+        Some(directory.path().to_path_buf());
+    let (_shutdown, rx) = watch::channel(false);
+    let Err(error) = spawn_gateway(&state, rx) else {
+        panic!("the gateway started without its tether control socket");
+    };
+    assert!(error.to_string().contains("control"), "{error}");
+    assert_eq!(std::fs::read_to_string(&socket).unwrap(), "not a socket");
+    // The failed start releases the state directory.
+    Store::open(directory.path()).unwrap();
+}
+
+#[tokio::test]
 async fn tether_route_change() {
     let laptop = Laptop::new().await;
     let directory = owner_tempdir();
-    let mut store = Store::open(directory.path()).unwrap();
-    store
-        .commit(None, &Record::Grant(laptop.grant.clone()))
-        .unwrap();
+    commit_grant(directory.path(), &laptop.grant);
     let mut state = test_server_state().await;
     let (shutdown, shutdown_rx) = watch::channel(false);
     let state_config = &mut Arc::get_mut(&mut state).unwrap().config;
@@ -347,7 +359,7 @@ async fn tether_route_change() {
         .unwrap();
     local.health(HealthRequest {}).await.unwrap();
 
-    let worker = tokio::spawn(run_gateway(state, store, shutdown_rx));
+    let worker = spawn_gateway(&state, shutdown_rx).unwrap().unwrap();
     let peer = laptop.session().await;
     bounded(peer.control(laptop.published())).await.unwrap();
 
@@ -445,7 +457,7 @@ async fn tether_route_change() {
     peer.shutdown().await;
 
     shutdown.send(true).unwrap();
-    bounded(worker).await.unwrap().unwrap();
+    bounded(worker).await.unwrap();
     bounded(local_gateway).await.unwrap();
     let store = Store::open(directory.path()).unwrap();
     assert!(
@@ -485,11 +497,12 @@ async fn tether_owner_socket_waits_in_non_dialable_states() {
             }
             _ => {}
         }
+        drop(store);
         let mut state = test_server_state().await;
         Arc::get_mut(&mut state).unwrap().config.tether_state_dir =
             Some(directory.path().to_path_buf());
         let (shutdown, rx) = watch::channel(false);
-        let worker = tokio::spawn(run_gateway(state, store, rx));
+        let worker = spawn_gateway(&state, rx).unwrap().unwrap();
         let expected = match expected {
             Phase::Inviting | Phase::Issued => Phase::Incomplete,
             state => state,
@@ -509,7 +522,7 @@ async fn tether_owner_socket_waits_in_non_dialable_states() {
             expected
         );
         shutdown.send(true).unwrap();
-        bounded(worker).await.unwrap().unwrap();
+        bounded(worker).await.unwrap();
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), laptop.listener.accept())
@@ -565,11 +578,7 @@ impl ApprovalGateway {
         Arc::get_mut(&mut state).unwrap().config = config;
         state.tls_acceptor.store(Some(Arc::new(acceptor)));
         let (shutdown, rx) = watch::channel(false);
-        let task = tokio::spawn(run_gateway(
-            state.clone(),
-            Store::open(directory.path()).unwrap(),
-            rx,
-        ));
+        let task = spawn_gateway(&state, rx).unwrap().unwrap();
         wait_for_owner(directory.path()).await;
         Self {
             directory,

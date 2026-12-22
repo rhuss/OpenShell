@@ -27,8 +27,10 @@ Outbound gateway tethering is disabled unless `state_dir` is set in
 `[openshell.gateway.tether]`. The same setting can be supplied with
 `--tether-state-dir` or `OPENSHELL_TETHER_STATE_DIR`; those process overrides
 win over the TOML value. The path must be absolute and, on Unix, must already
-be an owner-only directory with mode `0700`. Configuration preflight validates
-the directory without creating it or opening a tether socket.
+be an owner-only directory with mode `0700`. It holds a Unix control socket, so
+the operating system limits the length of its path. Configuration preflight
+validates the directory and its length without creating it or opening a tether
+socket. The gateway does not start if it cannot open that socket.
 
 On Linux or macOS, run `openshell tether invite` on the laptop, then run
 `openshell tether approve` on the gateway host as the gateway service owner.

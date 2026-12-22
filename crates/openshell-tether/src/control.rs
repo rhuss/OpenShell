@@ -15,9 +15,8 @@ use crate::store::Store;
 use crate::wire::{
     FailureKind, Frame, Operation, Phase, RevocationStatus, Side, Status, WireError,
 };
+use openshell_core::config::TETHER_CONTROL_SOCKET as CONTROL_SOCKET;
 use openshell_crypto::pki::certificate_expiry_ms;
-
-const CONTROL_SOCKET: &str = "control.sock";
 
 type Result<T, E = ControlError> = std::result::Result<T, E>;
 
@@ -159,8 +158,9 @@ async fn request_once(directory: &Path, command: &Frame) -> Result<Frame> {
     Store::validate_existing_directory(directory)?;
     let socket_path = directory.join(CONTROL_SOCKET);
     if socket_path.exists() {
-        validate_control_socket(&socket_path)?;
+        validate_owned_socket(&socket_path)?;
         if let Ok(mut stream) = UnixStream::connect(&socket_path).await {
+            validate_live_socket(&socket_path)?;
             let peer = peer_identity(&stream)?;
             if !peer.is_owner() {
                 return Err(ControlError::Forbidden);
@@ -172,6 +172,7 @@ async fn request_once(directory: &Path, command: &Frame) -> Result<Frame> {
             }
             return Ok(response);
         }
+        // Nobody owns the socket while this process holds the store.
         let mut store = Store::open(directory)?;
         cleanup_owned_socket(&socket_path);
         return handle_stopped(&mut store, command.clone());
@@ -189,14 +190,24 @@ impl Drop for Control {
     }
 }
 
+/// Remove a stale control socket. The caller holds the exclusive store lock.
+///
+/// A crash between binding and restricting the socket leaves it with its
+/// creation mode, so the mode matters only while something still listens.
 fn prepare_socket(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {
-            validate_control_socket(path)?;
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                return Err(ControlError::AlreadyBound);
+            validate_owned_socket(path)?;
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    validate_live_socket(path)?;
+                    return Err(ControlError::AlreadyBound);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?;
+                }
+                Err(error) => return Err(error.into()),
             }
-            std::fs::remove_file(path)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -204,22 +215,24 @@ fn prepare_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_control_socket(path: &Path) -> Result<()> {
+fn validate_owned_socket(path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_socket()
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-        || metadata.permissions().mode() & 0o777 != 0o600
-    {
+    if !metadata.file_type().is_socket() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(ControlError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Require the restricted mode on a socket that accepts connections.
+fn validate_live_socket(path: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(path)?.permissions().mode() & 0o777 != 0o600 {
         return Err(ControlError::Forbidden);
     }
     Ok(())
 }
 
 fn cleanup_owned_socket(path: &Path) {
-    let owned = std::fs::symlink_metadata(path).is_ok_and(|metadata| {
-        metadata.file_type().is_socket() && metadata.uid() == rustix::process::geteuid().as_raw()
-    });
-    if owned {
+    if validate_owned_socket(path).is_ok() {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -517,6 +530,78 @@ mod tests {
         drop(stale_control);
         drop(stale_store);
         assert!(!live_path.exists());
+    }
+
+    #[tokio::test]
+    async fn tether_stale_socket_recovery() {
+        let status = Frame {
+            version: 1,
+            operation: Operation::StatusRequest,
+            pair_id: None,
+            enrollment_id: None,
+            generation: None,
+            receipt: None,
+            status: None,
+            data: None,
+            failure: None,
+            message: None,
+        };
+        // An owner that stopped between binding its socket and restricting it
+        // leaves the creation mode behind.
+        let crashed = |path: &Path| {
+            let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            listener
+        };
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let directory = owner_tempdir();
+        let socket = directory.path().join(CONTROL_SOCKET);
+        drop(crashed(&socket));
+        let store = Store::open(directory.path()).unwrap();
+        // The owner that holds the lock decides about the socket.
+        assert!(request(directory.path(), status.clone()).await.is_err());
+        assert!(socket.exists());
+        let control = Control::bind(&store).unwrap();
+        assert_eq!(mode(&socket), 0o600);
+        drop(control);
+        drop(store);
+
+        drop(crashed(&socket));
+        let reply = request(directory.path(), status.clone()).await.unwrap();
+        assert_eq!(reply.operation, Operation::StatusResponse);
+        assert!(!socket.exists());
+
+        // A live endpoint with an open mode is neither used nor replaced.
+        let live = crashed(&socket);
+        let store = Store::open(directory.path()).unwrap();
+        assert!(matches!(
+            Control::bind(&store),
+            Err(ControlError::Forbidden)
+        ));
+        drop(store);
+        assert!(matches!(
+            request(directory.path(), status.clone()).await,
+            Err(ControlError::Forbidden)
+        ));
+        assert!(socket.exists());
+        drop(live);
+        std::fs::remove_file(&socket).unwrap();
+
+        // Neither is anything that is not a socket.
+        std::fs::write(&socket, "file").unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        assert!(matches!(
+            Control::bind(&store),
+            Err(ControlError::Forbidden)
+        ));
+        drop(store);
+        assert!(matches!(
+            request(directory.path(), status).await,
+            Err(ControlError::Forbidden)
+        ));
+        assert_eq!(std::fs::read_to_string(&socket).unwrap(), "file");
     }
 
     #[test]

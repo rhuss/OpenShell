@@ -35,25 +35,44 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use enroll::{GatewayInvitation, confirm_publication, enroll_gateway, publication_ack};
 use ingress::{EvidenceCheck, serve_client};
 use status::GatewayDiagnostics;
 
-/// Run the optional owner control socket and outbound worker until shutdown.
-pub async fn run_gateway(
+/// Start the owner control socket and outbound worker if the gateway has a
+/// tether state directory. They run until shutdown.
+///
+/// The socket is bound before this returns, so a gateway whose owner could
+/// not manage its tether does not start.
+pub fn spawn_gateway(
+    state: &Arc<ServerState>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Option<JoinHandle<()>>> {
+    let Some(state_dir) = &state.config.tether_state_dir else {
+        return Ok(None);
+    };
+    let store = Store::open(state_dir).map_err(|error| {
+        Error::config(format!("failed to open tether state directory: {error}"))
+    })?;
+    let control = Control::bind(&store)
+        .map_err(|error| Error::config(format!("failed to bind tether control socket: {error}")))?;
+    Ok(Some(tokio::spawn(run_gateway(
+        state.clone(),
+        store,
+        control,
+        shutdown,
+    ))))
+}
+
+async fn run_gateway(
     state: Arc<ServerState>,
     store: Store,
+    control: Control,
     shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    if state.config.tether_state_dir.is_none() {
-        return Ok(());
-    }
-
-    let control = Control::bind(&store)
-        .map_err(|error| Error::config(format!("failed to bind tether control: {error}")))?;
+) {
     let worker = GatewayWorker {
         state,
         store: Arc::new(Mutex::new(store)),
@@ -65,7 +84,6 @@ pub async fn run_gateway(
         worker.serve_control(control, shutdown.clone()),
         worker.connect_and_serve(shutdown)
     );
-    Ok(())
 }
 
 /// The current Unix time in milliseconds.
