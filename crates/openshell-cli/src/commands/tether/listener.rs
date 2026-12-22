@@ -10,7 +10,7 @@ use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_tether::control::{Control, ControlRequest, revoke_stopped};
 use openshell_tether::diagnostics::{utc_now_ms, wait_until_ms};
 use openshell_tether::revocation::{
-    abandon_expired_laptop_delivery, confirm, record_gateway_confirmation, withdraw_with_receipt,
+    abandon_expired_laptop_delivery, confirm, record_confirmation, withdraw_with_receipt,
 };
 use openshell_tether::session::{MAX_CLIENT_STREAMS, Session};
 use openshell_tether::state::{ListenerStateRecord, Record, RevocationEndpoint, RevocationRecord};
@@ -613,7 +613,7 @@ async fn confirm_exchange(store: &mut Store, exchange: Exchange) -> Result<()> {
     // Keep the transport identity if delivery is interrupted so a restart
     // can finish the same exchange using only saved listener state.
     let local_receipt = local.frame(Operation::RevokeAcknowledged);
-    record_gateway_confirmation(store, &local_receipt).into_diagnostic()?;
+    record_confirmation(store, &local_receipt).into_diagnostic()?;
     let delivery = Frame {
         operation: Operation::RevokeAcknowledged,
         ..response
@@ -633,6 +633,11 @@ async fn confirm_exchange(store: &mut Store, exchange: Exchange) -> Result<()> {
         return Err(miette!("gateway did not acknowledge withdrawal delivery"));
     }
     confirm(store, &local_receipt).into_diagnostic()?;
+    // The gateway probes the session right behind its reply to learn that it
+    // arrived. Closing first could hide that and make the gateway dial again.
+    // Keep the wait short: owner requests are not answered meanwhile, and only
+    // a gateway that probes ends the session itself.
+    let _ = tokio::time::timeout(Duration::from_millis(100), exchange.session.closed()).await;
     exchange.session.shutdown().await;
     Ok(())
 }

@@ -1292,7 +1292,7 @@ mod tests {
 
         // The attempt is nothing the gateway could report, dial or withdraw.
         assert!(super::super::dialable_grant(&store).unwrap().is_none());
-        assert!(!super::super::delivery_owed(&store, attempts[2].0));
+        assert!(super::super::saved_delivery(&store, attempts[2].0).is_none());
         let revoke = frame(Operation::Revoke, Some(attempts[2].0), None, None, None);
         assert!(openshell_tether::control::revoke_stopped(&mut store, revoke).is_err());
         assert!(store.read().unwrap().is_none());

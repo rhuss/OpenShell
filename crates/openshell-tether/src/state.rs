@@ -132,7 +132,7 @@ impl Record {
                         return Err(StateError::InvalidRecord);
                     }
                     (_, None) => {}
-                    (status, Some(control)) => {
+                    (_, Some(control)) => {
                         nonempty_digest(&control.peer_leaf_digest)?;
                         nonempty_digest(&control.commit_receipt)?;
                         nonempty_bytes(&control.peer_ca)?;
@@ -143,12 +143,9 @@ impl Record {
                             (RevocationEndpoint::Dial(_), Side::Gateway)
                                 | (RevocationEndpoint::Listen { .. }, Side::Laptop)
                         );
-                        // Only the laptop retains its identity after
-                        // confirmation, to finish the delivery exchange.
-                        if !endpoint_matches
-                            || (status == RevocationStatus::Confirmed
-                                && record.side != Side::Laptop)
-                        {
+                        // Either side may keep its identity after confirmation
+                        // to finish the delivery exchange.
+                        if !endpoint_matches {
                             return Err(StateError::InvalidRecord);
                         }
                     }
@@ -346,10 +343,10 @@ pub struct ListenerStateRecord {
 
 /// Terminal withdrawal of a pairing.
 ///
-/// `status` is `Pending` exactly while `control` holds a delivery obligation
-/// to the peer. `Confirmed` means nothing remains owed to the peer, except
-/// that the laptop keeps `control` until its delivery receipt reaches the
-/// gateway.
+/// `status` is `Pending` until the peer confirms the decision. After that,
+/// `control` remains only to finish the delivery exchange: on the laptop until
+/// the gateway answers its delivery receipt, and on the gateway until that
+/// answer has reached the laptop.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RevocationRecord {
     pub pairing_id: PairId,
@@ -473,8 +470,7 @@ pub fn validate_transition(current: Option<&Record>, next: &Record) -> Result<()
 }
 
 /// A saved decision only moves to `Confirmed`, keeping its identity. The
-/// laptop may keep its delivery transport across that step; otherwise the
-/// transport is dropped.
+/// delivery transport is either kept across that step or dropped.
 fn revocation_update_allowed(revoked: &RevocationRecord, updated: &RevocationRecord) -> bool {
     updated.pairing_id == revoked.pairing_id
         && updated.receipt == revoked.receipt
@@ -484,9 +480,7 @@ fn revocation_update_allowed(revoked: &RevocationRecord, updated: &RevocationRec
         && updated.dedicated_leaf_digest == revoked.dedicated_leaf_digest
         && updated.status == RevocationStatus::Confirmed
         && (updated.control.is_none()
-            || (revoked.status == RevocationStatus::Pending
-                && revoked.side == Side::Laptop
-                && updated.control == revoked.control))
+            || (revoked.status == RevocationStatus::Pending && updated.control == revoked.control))
 }
 
 /// A withdrawn pairing gives way to a new enrollment on the same side.
