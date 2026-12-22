@@ -330,9 +330,12 @@ workflow passes that flag, so those rows run only by hand.
 The `features/gateway-tether` row is such a manual-only row. It uses the
 Docker driver and the `ubuntu-docker-rootful-gateway-tether` environment. To
 run it, stage the Docker driver and the other `binaries` installer inputs in
-`artifacts/`, then run:
+`artifacts/`. The driver runs the sandbox binary from the host, which the
+installer sets up only with the patch from `ai-openshell/desktop`. Apply it for
+the run, with the path to your desktop checkout:
 
 ```shell
+git apply ../desktop/.github/tmachine-sandbox.patch
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite features/gateway-tether --environment ubuntu-docker-rootful-gateway-tether \
   --installer binaries
