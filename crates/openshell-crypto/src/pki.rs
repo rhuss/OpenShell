@@ -466,7 +466,7 @@ fn prepare_params(
     Ok(params)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "aws-lc"))]
 mod tests {
     use super::*;
 
