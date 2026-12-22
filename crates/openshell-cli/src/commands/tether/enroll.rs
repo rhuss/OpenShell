@@ -12,7 +12,7 @@ use openshell_bootstrap::{
 use openshell_crypto::pki::{
     KeyPair, certificate_der_from_pem, certificate_matches_key, verify_dedicated_client_certificate,
 };
-use openshell_tether::diagnostics::utc_now_ms;
+use openshell_tether::diagnostics::{utc_now_ms, wait_until_ms};
 use openshell_tether::enrollment::{
     EnrollmentError, GrantPayload, Invitation, LocalEnrollment, check_fresh_invite, claim, invite,
     read_reply,
@@ -178,16 +178,8 @@ async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<List
             "tether state is not resumable; revoke the existing pairing before enrolling again"
         ));
     };
-    let now = utc_now_ms().unwrap_or(0);
-    if !enrollment.committed() && now >= enrollment.expires_at_ms {
-        return Err(miette!(
-            "the tether invitation expired before gateway commitment; start a fresh enrollment"
-        ));
-    }
-    if enrollment.committed() && now >= enrollment.credential_expires_at_ms {
-        return Err(miette!(
-            "the tether credential expired before publication; start a fresh enrollment with openshell tether invite"
-        ));
+    if utc_now_ms().unwrap_or(0) >= enrollment.recovery_expires_at_ms() {
+        return Err(recovery_ended(&enrollment));
     }
 
     let listen_address =
@@ -232,6 +224,11 @@ async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<List
         invitation_path: PathBuf::new(),
     };
 
+    if utc_now_ms().is_none_or(|now| now >= enrollment.expires_at_ms) {
+        eprintln!(
+            "The invitation expired, but the gateway may have committed this enrollment. Ask its owner to run openshell tether approve again with the same invitation. If that reports an expired invitation, stop this command and start a fresh enrollment."
+        );
+    }
     let saved_transport = TransportIdentity::try_from(&enrollment.laptop_transport_identity)
         .into_diagnostic()
         .wrap_err("invalid saved laptop transport identity")?;
@@ -250,6 +247,30 @@ async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<List
         staged: None,
     };
     serve_resume(context, network_listener).await
+}
+
+/// Why `enrollment` can no longer be finished, and what to do instead.
+fn recovery_ended(enrollment: &EnrollmentRecord) -> miette::Report {
+    if enrollment.possibly_committed() {
+        miette!(
+            "the tether credential expired before publication; start a fresh enrollment with openshell tether invite"
+        )
+    } else {
+        miette!(
+            "the tether invitation expired before gateway commitment; start a fresh enrollment with openshell tether invite"
+        )
+    }
+}
+
+/// Wait until `deadline_ms` by the wall clock or by a timer started now,
+/// whichever is first. A suspended laptop stops only the timer.
+async fn wait_for_expiry(deadline_ms: i64) {
+    let remaining = deadline_ms.saturating_sub(utc_now_ms().unwrap_or(deadline_ms));
+    let timer = Duration::from_millis(u64::try_from(remaining).unwrap_or(0));
+    tokio::select! {
+        () = tokio::time::sleep(timer) => {}
+        () = wait_until_ms(deadline_ms) => {}
+    }
 }
 
 struct ResumeContext<'a> {
@@ -355,11 +376,20 @@ async fn serve_resume(
     );
     let (mut channel, deadline) = {
         let transport = &context.transport;
+        let expiry = wait_for_expiry(context.enrollment.recovery_expires_at_ms());
+        tokio::pin!(expiry);
         let mut candidates = Candidates::new(&listener, |socket| {
             resume_candidate(socket, &gateway_trust, transport)
         });
         loop {
-            match candidates.next().await.into_diagnostic()? {
+            let candidate = tokio::select! {
+                // Expiry comes first, so a flood of rejected candidates
+                // cannot hold it off.
+                biased;
+                () = &mut expiry => return Err(recovery_ended(context.enrollment)),
+                candidate = candidates.next() => candidate.into_diagnostic()?,
+            };
+            match candidate {
                 Ok(verified) => break verified,
                 Err(error) => tracing::debug!(%error, "tether resume candidate rejected"),
             }
@@ -376,9 +406,17 @@ async fn serve_resume(
 
     match response.operation {
         Operation::Grant => {
+            // The gateway offers its grant only while it has not committed.
+            if utc_now_ms().is_none_or(|now| now >= context.enrollment.expires_at_ms) {
+                return Err(miette!(
+                    "the gateway never committed this enrollment and its invitation expired; start a fresh enrollment with openshell tether invite"
+                ));
+            }
             let grant = decode_grant(&response)?;
             verify_grant(&grant, &context.user_key)?;
             apply_grant(context.enrollment, &response, &grant)?;
+            // Saved before the gateway learns that the laptop is prepared, so
+            // a lost commitment can be recovered until the credential expires.
             commit_enrollment(context.store, context.enrollment.clone())?;
             let profile_port = local_port(&context.input.local_address)?;
             stage_profile(&mut context, profile_port)?;
@@ -1478,6 +1516,21 @@ mod tests {
             (channel, deadline)
         }
 
+        /// The grant that the gateway returns until it commits.
+        fn grant(&self) -> Frame {
+            let payload = GrantPayload {
+                public_client_issuer: BASE64.encode(&self.record.public_client_issuer),
+                issued_leaf: BASE64.encode(&self.record.issued_leaf),
+                server_ca: BASE64.encode(&self.record.server_ca),
+                subject: self.record.subject.clone(),
+                expires_at_ms: self.record.credential_expires_at_ms,
+            };
+            Frame {
+                data: Some(serde_json::to_vec(&payload).unwrap()),
+                ..self.frame(Operation::Grant)
+            }
+        }
+
         /// Answer the resumed laptop with the saved commitment. Returns the
         /// published receipt, or an error if the laptop stops first.
         async fn commit(&self) -> Result<Frame> {
@@ -1686,6 +1739,146 @@ mod tests {
                 let _ = listening.await;
                 assert_eq!(enrollment.key_path().exists(), kept);
                 let _ = std::fs::remove_file(enrollment.key_path());
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_lost_commitment_recovers_after_invitation_expiry() {
+        with_profiles(async {
+            let expires_at_ms = utc_now_ms().unwrap() + 3_000;
+            let enrollment =
+                IssuedEnrollment::save("tether-lost-commit-demo", Phase::Issued, expires_at_ms)
+                    .await;
+
+            // The laptop prepares, and the gateway's commitment never arrives.
+            let resumed = enrollment.resume();
+            let (mut channel, deadline) = enrollment.dial().await;
+            write_frame(&mut channel, &enrollment.grant(), deadline)
+                .await
+                .unwrap();
+            let prepared = read_frame(&mut channel, deadline).await.unwrap();
+            assert_eq!(prepared.operation, Operation::Prepared);
+            drop(channel);
+            assert!(resumed.await.unwrap().is_err());
+            assert!(get_gateway_metadata("tether-lost-commit-demo").is_none());
+
+            // The invitation expires before the laptop owner resumes.
+            while utc_now_ms().unwrap() < expires_at_ms {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let resumed = enrollment.resume();
+            let published = tokio::select! {
+                published = enrollment.commit() => published.unwrap(),
+                () = async {
+                    while !resumed.is_finished() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                } => panic!("the committed enrollment did not resume"),
+            };
+            assert_eq!(published.operation, Operation::Published);
+            let listener = resumed.await.unwrap().unwrap();
+            assert_eq!(
+                listener.publication_receipt,
+                enrollment.record.commit_receipt
+            );
+            assert!(get_gateway_metadata("tether-lost-commit-demo").is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_expired_enrollment_needs_a_commitment() {
+        with_profiles(async {
+            let enrollment =
+                IssuedEnrollment::save("tether-uncommitted-demo", Phase::Issued, 1).await;
+            let resumed = enrollment.resume();
+            // A gateway that never committed offers its grant again. Preparing
+            // now would let it commit after the invitation expired.
+            let (mut channel, deadline) = tokio::select! {
+                dialed = enrollment.dial() => dialed,
+                () = async {
+                    while !resumed.is_finished() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                } => panic!("the possibly committed enrollment did not resume"),
+            };
+            write_frame(&mut channel, &enrollment.grant(), deadline)
+                .await
+                .unwrap();
+            assert!(read_frame(&mut channel, deadline).await.is_err());
+            let Err(error) = resumed.await.unwrap() else {
+                panic!("an expired enrollment was published without a commitment");
+            };
+            assert!(error.to_string().contains("never committed"), "{error}");
+            assert!(get_gateway_metadata("tether-uncommitted-demo").is_none());
+            assert!(matches!(
+                saved_record(enrollment.state.path()),
+                Some(Record::Enrollment(saved)) if saved == enrollment.record
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_resume_wait_is_bounded() {
+        with_profiles(async {
+            let hour = Duration::from_hours(1);
+            let now = utc_now_ms().unwrap();
+            for (name, phase, expires_at_ms, wait, message) in [
+                (
+                    "tether-claimed-demo",
+                    Phase::Claimed,
+                    now + 600_000,
+                    Duration::from_mins(10),
+                    "invitation expired",
+                ),
+                (
+                    "tether-issued-demo",
+                    Phase::Issued,
+                    now + 600_000,
+                    hour * 24,
+                    "credential expired",
+                ),
+                (
+                    "tether-committed-demo",
+                    Phase::Committed,
+                    1,
+                    hour * 24,
+                    "credential expired",
+                ),
+            ] {
+                let enrollment = IssuedEnrollment::save(name, phase, expires_at_ms).await;
+                tokio::time::pause();
+                let start = Instant::now();
+                let result = tokio::time::timeout(hour * 48, enrollment.resume()).await;
+                let waited = start.elapsed();
+                tokio::time::resume();
+                let Err(error) = result
+                    .unwrap_or_else(|_| panic!("{name} kept waiting for the gateway"))
+                    .unwrap()
+                else {
+                    panic!("{name} finished without a gateway");
+                };
+                assert!(error.to_string().contains(message), "{error}");
+                assert!(error.to_string().contains("tether invite"), "{error}");
+                let margin = Duration::from_mins(1);
+                assert!(
+                    waited + margin >= wait && waited <= wait + margin,
+                    "{name} waited {waited:?}"
+                );
+                // The state stays available to status, revoke and resume.
+                assert!(matches!(
+                    saved_record(enrollment.state.path()),
+                    Some(Record::Enrollment(saved)) if saved == enrollment.record
+                ));
+                assert!(enrollment.key_path().exists());
+                TcpListener::bind(&enrollment.record.listen_address)
+                    .await
+                    .unwrap();
             }
         })
         .await;
