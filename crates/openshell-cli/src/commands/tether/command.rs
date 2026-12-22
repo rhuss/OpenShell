@@ -12,6 +12,7 @@ use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use openshell_tether::control::{AddressUpdateRequest, ApprovalPreview, ApproveRequest, request};
 use openshell_tether::routes::Routes;
+use openshell_tether::state::Record;
 use openshell_tether::store::Store;
 use openshell_tether::wire::{Frame, Operation, Phase, RevocationStatus, Side};
 use tokio::signal::unix::{SignalKind, signal};
@@ -293,7 +294,19 @@ async fn approve(input: ApproveArgs) -> Result<()> {
     Ok(())
 }
 
+/// Whether the laptop state in `directory` is an enrollment whose commitment
+/// the gateway may have saved without the laptop knowing.
+fn commitment_unknown(directory: &Path) -> bool {
+    Store::open(directory)
+        .and_then(|store| store.read())
+        .is_ok_and(|record| {
+            matches!(record, Some(Record::Enrollment(enrollment))
+                if enrollment.possibly_committed() && !enrollment.committed())
+        })
+}
+
 async fn revoke(directory: &Path) -> Result<()> {
+    let commitment_unknown = commitment_unknown(directory);
     let response = revoke_local(directory).await?;
     let status = response
         .status
@@ -313,6 +326,11 @@ async fn revoke(directory: &Path) -> Result<()> {
         }
         (_, RevocationStatus::Pending | RevocationStatus::Confirmed) => {
             println!("Tether pairing revoked.");
+            if commitment_unknown {
+                eprintln!(
+                    "The gateway may already have committed this enrollment. Ask its owner to run openshell tether revoke on the gateway host as well."
+                );
+            }
             Ok(())
         }
         _ => Err(miette!("tether owner did not confirm withdrawal")),
