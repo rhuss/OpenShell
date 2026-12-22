@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -390,24 +390,67 @@ pub(super) async fn owner_request(directory: &Path, command: Frame) -> Result<Fr
 }
 
 fn read_confirmation() -> Result<bool> {
-    let stdin = io::stdin();
-    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+    confirmation_from(io::stdin().as_fd())
+}
+
+/// Read one complete line, or everything before the end of input.
+fn confirmation_from(input: BorrowedFd<'_>) -> Result<bool> {
+    const MAX_ANSWER_BYTES: usize = 32;
+    let mut fds = [PollFd::new(input, PollFlags::POLLIN)];
     let deadline = Instant::now() + Duration::from_mins(1);
     let mut answer = Vec::new();
-    while answer.len() < 32 {
+    loop {
         let timeout = PollTimeout::try_from(deadline.saturating_duration_since(Instant::now()))
             .into_diagnostic()?;
         if poll(&mut fds, timeout).into_diagnostic()? == 0 {
             return Err(miette!("tether confirmation timed out"));
         }
         let mut byte = [0];
-        if nix::unistd::read(stdin.as_raw_fd(), &mut byte).into_diagnostic()? == 0
+        if nix::unistd::read(input.as_raw_fd(), &mut byte).into_diagnostic()? == 0
             || byte == [b'\n']
         {
             break;
+        }
+        if answer.len() == MAX_ANSWER_BYTES {
+            return Err(miette!(
+                "tether confirmation is too long; answer y or yes to confirm"
+            ));
         }
         answer.push(byte[0]);
     }
     let answer = String::from_utf8_lossy(&answer);
     Ok(answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answer the prompt with `input` and then the end of input.
+    fn confirm_with(input: &str) -> Result<bool> {
+        let (reader, writer) = io::pipe().unwrap();
+        (&writer).write_all(input.as_bytes()).unwrap();
+        drop(writer);
+        confirmation_from(reader.as_fd())
+    }
+
+    #[test]
+    fn tether_confirmation_needs_a_complete_answer() {
+        for accepted in ["y\n", "yes\n", " YES \r\n", "y", "yes"] {
+            assert!(confirm_with(accepted).unwrap(), "{accepted:?}");
+        }
+        for declined in ["", "\n", "n\n", "no", "yes please\n", "\nyes\n"] {
+            assert!(!confirm_with(declined).unwrap(), "{declined:?}");
+        }
+        // The answer continues past the limit, so its start decides nothing.
+        let padding = " ".repeat(40);
+        for oversized in [
+            format!("yes{padding}but not this one\n"),
+            format!("yes{padding}"),
+            format!("no{padding}\n"),
+        ] {
+            let error = confirm_with(&oversized).unwrap_err();
+            assert!(error.to_string().contains("too long"), "{error}");
+        }
+    }
 }
