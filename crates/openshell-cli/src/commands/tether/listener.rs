@@ -27,6 +27,7 @@ use tokio::time::Instant;
 
 use super::candidates::{Candidates, client_hello, next_connection};
 use super::enroll::{parse_local_address, parse_network_address};
+use super::staging::reconcile_published;
 use super::status::ListenerDiagnostics;
 
 struct Listener {
@@ -353,7 +354,10 @@ pub async fn run_listener(mut store: Store) -> Result<()> {
     let mut owner = Control::bind(&store).into_diagnostic()?;
     let diagnostics = ListenerDiagnostics::default();
     let saved = match store.read().into_diagnostic()? {
-        Some(Record::ListenerState(saved)) => saved,
+        Some(Record::ListenerState(saved)) => {
+            reconcile_published(store.directory(), &saved)?;
+            saved
+        }
         Some(Record::Revocation(record)) if record.side == Side::Laptop => {
             return Box::pin(run_withdrawal_listener(
                 store,

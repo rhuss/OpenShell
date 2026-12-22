@@ -26,17 +26,14 @@ use openshell_tether::transport::{
 };
 use openshell_tether::wire::{Frame, Operation, PairId, Phase};
 use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
 use super::candidates::{Candidates, client_hello};
+use super::staging::{self, StagedKey};
 use super::status::fingerprint;
-
-/// Protected staging key for the dedicated user key, inside the state directory.
-const STAGING_KEY: &str = "user-key.pem";
 
 /// Budget for one claim or resume exchange, from accepting its connection.
 const EXCHANGE_BUDGET: Duration = Duration::from_mins(1);
@@ -67,44 +64,6 @@ pub async fn enroll_laptop(store: &mut Store, mode: InviteMode) -> Result<Listen
     }
 }
 
-/// Removes the staging key unless the claimed enrollment that refers to it
-/// was saved.
-struct StagingKey {
-    path: PathBuf,
-    keep: bool,
-}
-
-impl StagingKey {
-    fn keep(&mut self) {
-        self.keep = true;
-    }
-}
-
-impl Drop for StagingKey {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Remove the staging key left by an enrollment that a revoke discarded.
-///
-/// Holding the store lock keeps a concurrent fresh invitation from losing
-/// its new key. A directory still in use by another process is left alone.
-pub(super) fn discard_staging_key(state_dir: &Path) {
-    let Ok(store) = Store::open(state_dir) else {
-        return;
-    };
-    if matches!(store.read(), Ok(Some(Record::Revocation(_)))) {
-        remove_staging_key(state_dir);
-    }
-}
-
-fn remove_staging_key(state_dir: &Path) {
-    let _ = std::fs::remove_file(state_dir.join(STAGING_KEY));
-}
-
 async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<ListenerStateRecord> {
     let listen_address = parse_network_address(&input.listen_address, input.allow_wildcard)?;
     let local_address = parse_local_address(&input.local_address, listen_address.port())?;
@@ -130,17 +89,15 @@ async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<Liste
     let user_key_digest = openshell_crypto::sha256(&user_key.public_key_der())
         .into_diagnostic()
         .wrap_err("failed to fingerprint the dedicated user key")?;
-    // The saved state is replaceable, so a leftover staging key belongs to
-    // an abandoned enrollment.
-    remove_staging_key(&input.state_dir);
-    let key_path = write_user_key(&input.state_dir, &user_key)?;
-    let mut staging_key = StagingKey {
-        path: key_path.clone(),
-        keep: false,
-    };
-
+    // The saved invitation accounts for the new key, so the key of the
+    // enrollment it replaces goes first and the new one follows it.
+    staging::clear(store)?;
     let invitation = invite(store, &input.invitation_path, user_key_digest)
         .map_err(|error| miette!("failed to create the tether invitation: {error}"))?;
+    let mut staged_key = StagedKey::write(&input.state_dir, &user_key).inspect_err(|_| {
+        let _ = std::fs::remove_file(&input.invitation_path);
+    })?;
+    let key_path = staged_key.path().to_path_buf();
     eprintln!(
         "Tether invitation written to {} and expires at Unix time {}.",
         input.invitation_path.display(),
@@ -159,10 +116,14 @@ async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<Liste
         signing_request: signing_request.clone(),
         laptop_transport_identity: StoredTransportIdentity::from(&invitation.transport),
     };
-    let (mut enrollment, mut channel, deadline) =
-        accept_claim(store, &network_listener, &invitation, local).await?;
-    // The saved enrollment refers to the key, and resume needs it.
-    staging_key.keep();
+    let claimed = accept_claim(store, &network_listener, &invitation, local).await;
+    // A saved enrollment refers to the key, and resume needs it. Saving can
+    // fail after the claim is already installed, so only an invitation that
+    // is still unclaimed releases the key.
+    if claimed.is_ok() || !matches!(store.read(), Ok(Some(Record::Invitation(_)))) {
+        staged_key.keep();
+    }
+    let (mut enrollment, mut channel, deadline) = claimed?;
     let acknowledgement = Frame {
         version: 1,
         operation: Operation::ClaimAccepted,
@@ -202,7 +163,14 @@ async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<List
             "no tether enrollment exists; start enrollment without --resume"
         ));
     };
+    // An interrupted save may have left the record without a durable directory
+    // entry. The gateway must not rely on it before that is finished.
+    store
+        .sync()
+        .into_diagnostic()
+        .wrap_err("failed to save the tether enrollment")?;
     if let Record::ListenerState(saved) = record {
+        staging::reconcile_published(&state_dir, &saved)?;
         return Ok(saved);
     }
     let Record::Enrollment(mut enrollment) = record else {
@@ -474,6 +442,9 @@ async fn publish_and_confirm(
     } else if let Some(profile) = context.profile.as_ref() {
         verify_profile(context.enrollment, local_port_value, profile)?;
     }
+    // The published profile holds the key now. The listener state may be handed
+    // to another account, so it is saved only once the staged copy is gone.
+    staging::remove(&context.key_path)?;
     let expected = context
         .store
         .generation()
@@ -484,7 +455,6 @@ async fn publish_and_confirm(
         .store
         .commit(expected, &Record::ListenerState(listener_state.clone()))
         .map_err(|error| miette!("failed to persist the tether listener state: {error}"))?;
-    let _ = std::fs::remove_file(&context.key_path);
 
     let mut published = receipt_frame(
         Operation::Published,
@@ -747,34 +717,6 @@ fn local_port(value: &str) -> Result<u16> {
     parse_local_address(value, 0).map(|address| address.port())
 }
 
-fn write_user_key(state_dir: &Path, key: &KeyPair) -> Result<PathBuf> {
-    let path = state_dir.join(STAGING_KEY);
-    let pem = key
-        .serialize_pem()
-        .into_diagnostic()
-        .wrap_err("failed to encode the dedicated user key")?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .into_diagnostic()
-        .wrap_err("failed to create protected tether user staging key")?;
-    let written = {
-        use std::io::Write;
-        file.write_all(pem.as_bytes())
-            .and_then(|()| file.sync_all())
-            .into_diagnostic()
-            .wrap_err("failed to write protected tether user staging key")
-            .and_then(|()| openshell_core::paths::set_file_owner_only(&path))
-    };
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
-    }
-    Ok(path)
-}
-
 fn der_to_pem(label: &str, der: &[u8]) -> String {
     use std::fmt::Write;
 
@@ -817,6 +759,7 @@ mod tests {
     use openshell_tether::transport::{TransportError, dial};
     use openshell_tether::wire::Side;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use temp_env::async_with_vars;
     use tokio::task::JoinHandle;
 
@@ -860,6 +803,15 @@ mod tests {
         invitation_path: PathBuf,
     ) -> JoinHandle<Result<ListenerStateRecord>> {
         let (listen_port, local_port) = free_ports().await;
+        start_fresh_on(state_dir, invitation_path, listen_port, local_port)
+    }
+
+    fn start_fresh_on(
+        state_dir: &Path,
+        invitation_path: PathBuf,
+        listen_port: u16,
+        local_port: u16,
+    ) -> JoinHandle<Result<ListenerStateRecord>> {
         let input = FreshInvite {
             state_dir: state_dir.to_path_buf(),
             name: "tether-recovery-demo".into(),
@@ -892,7 +844,7 @@ mod tests {
             gateway_transport_ca: vec![6],
             laptop_transport_identity: StoredTransportIdentity::from(&laptop),
             profile_name: "tether-recovery-demo".into(),
-            client_key_reference: state_dir.join(STAGING_KEY).display().to_string(),
+            client_key_reference: staging::key_path(state_dir).display().to_string(),
             listen_address: "127.0.0.1:1".into(),
             allow_wildcard: false,
             local_address: "127.0.0.1:2".into(),
@@ -1199,7 +1151,7 @@ mod tests {
                     gateway_transport_ca: gateway.ca_der().to_vec(),
                     laptop_transport_identity: listener.laptop_transport_identity.clone(),
                     profile_name: input.name.clone(),
-                    client_key_reference: expired.path().join(STAGING_KEY).display().to_string(),
+                    client_key_reference: staging::key_path(expired.path()).display().to_string(),
                     listen_address: listen_address.clone(),
                     allow_wildcard: false,
                     local_address: local_address.clone(),
@@ -1326,11 +1278,11 @@ mod tests {
             ],
             async move {
                 // Stopping before a claim removes the staging key.
-                let key = state.path().join(STAGING_KEY);
+                let key = staging::key_path(state.path());
                 let first = exports.path().join("first.json");
                 let task = start_fresh(state.path(), first.clone()).await;
                 wait_for_file(&first).await;
-                assert!(key.exists());
+                let abandoned = std::fs::read_to_string(&key).unwrap();
                 task.abort();
                 assert!(matches!(task.await, Err(error) if error.is_cancelled()));
                 assert!(!key.exists());
@@ -1341,15 +1293,13 @@ mod tests {
 
                 // A fresh invitation replaces an unclaimed one and a key a
                 // killed process left behind.
-                std::fs::write(&key, "stale").unwrap();
+                std::fs::write(&key, &abandoned).unwrap();
                 let second = exports.path().join("second.json");
                 let task = start_fresh(state.path(), second.clone()).await;
                 wait_for_file(&second).await;
-                assert!(
-                    std::fs::read_to_string(&key)
-                        .unwrap()
-                        .contains("PRIVATE KEY")
-                );
+                let replaced = std::fs::read_to_string(&key).unwrap();
+                assert!(replaced.contains("PRIVATE KEY"));
+                assert_ne!(replaced, abandoned);
                 task.abort();
                 let _ = task.await;
                 assert!(!key.exists());
@@ -1357,7 +1307,7 @@ mod tests {
                 // It also replaces an expired enrollment the gateway never
                 // committed, with its staging key.
                 save_claimed_enrollment(expired.path(), 1);
-                let expired_key = expired.path().join(STAGING_KEY);
+                let expired_key = staging::key_path(expired.path());
                 std::fs::write(&expired_key, "stale").unwrap();
                 let third = exports.path().join("third.json");
                 let task = start_fresh(expired.path(), third.clone()).await;
@@ -1377,7 +1327,7 @@ mod tests {
                 // A claim still in progress is kept until revoked.
                 let pairing =
                     save_claimed_enrollment(claimed.path(), utc_now_ms().unwrap() + 600_000);
-                let claimed_key = claimed.path().join(STAGING_KEY);
+                let claimed_key = staging::key_path(claimed.path());
                 std::fs::write(&claimed_key, "claimed").unwrap();
                 let fourth = exports.path().join("fourth.json");
                 let Err(error) = start_fresh(claimed.path(), fourth.clone())
@@ -1391,13 +1341,13 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&claimed_key).unwrap(), "claimed");
                 assert!(!fourth.exists());
 
+                staging::discard_revoked(claimed.path()).unwrap();
+                assert!(!claimed_key.exists());
                 let revoke = frame(Operation::Revoke, Some(pairing), None, None, None);
                 let reply = openshell_tether::control::request(claimed.path(), revoke)
                     .await
                     .unwrap();
                 assert_eq!(reply.operation, Operation::RevokeAcknowledged);
-                discard_staging_key(claimed.path());
-                assert!(!claimed_key.exists());
                 let Some(Record::Revocation(revoked)) = saved_record(claimed.path()) else {
                     panic!("the unfinished enrollment was not discarded");
                 };
@@ -1410,6 +1360,334 @@ mod tests {
                 assert!(!claimed_key.exists());
             },
         ))
+        .await;
+    }
+
+    /// A laptop enrollment saved after the gateway issued its credential.
+    struct IssuedEnrollment {
+        state: tempfile::TempDir,
+        record: EnrollmentRecord,
+        gateway: TransportIdentity,
+        laptop_trust: PeerTrust,
+        key_pem: String,
+    }
+
+    impl IssuedEnrollment {
+        /// Save an enrollment in `phase` for the profile `name`, with its
+        /// staging key and an invitation that expires at `expires_at_ms`.
+        async fn save(name: &str, phase: Phase, expires_at_ms: i64) -> Self {
+            let state = owner_tempdir();
+            let laptop = TransportIdentity::generate(Side::Laptop).unwrap();
+            let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
+            let key = openshell_crypto::pki::generate_keypair().unwrap();
+            let signing_request = openshell_crypto::pki::create_request(&key).unwrap();
+            let verified = openshell_crypto::pki::verify_request(&signing_request).unwrap();
+            let credential_expires_at_ms = utc_now_ms().unwrap() + 86_400_000;
+            let chain =
+                openshell_crypto::pki::issue_client(&verified, "alice", credential_expires_at_ms)
+                    .unwrap();
+            let (listen_port, local_port) = free_ports().await;
+            let key_path = staging::key_path(state.path());
+            let key_pem = key.serialize_pem().unwrap();
+            std::fs::write(&key_path, &key_pem).unwrap();
+            let record = EnrollmentRecord {
+                invitation_id: [1; 32],
+                pairing_id: PairId([4; 16]),
+                expires_at_ms,
+                gateway_transport_leaf_digest: gateway.leaf_digest(),
+                gateway_transport_ca: gateway.ca_der().to_vec(),
+                laptop_transport_identity: StoredTransportIdentity::from(&laptop),
+                profile_name: name.into(),
+                client_key_reference: key_path.display().to_string(),
+                listen_address: format!("127.0.0.1:{listen_port}"),
+                allow_wildcard: false,
+                local_address: format!("127.0.0.1:{local_port}"),
+                signing_request,
+                issuance_receipt: [8; 32],
+                public_client_issuer: chain.issuer_der.clone(),
+                issued_leaf: chain.leaf_der.clone(),
+                issued_leaf_digest: openshell_crypto::sha256(&chain.leaf_der).unwrap(),
+                server_ca: laptop.ca_der().to_vec(),
+                subject: "alice".into(),
+                publication_phase: phase,
+                credential_expires_at_ms,
+                commit_receipt: [9; 32],
+            };
+            let invitation = Record::Invitation(InvitationRecord {
+                invitation_id: record.invitation_id,
+                expires_at_ms,
+                secret_digest: [2; 32],
+                laptop_transport_ca: laptop.ca_der().to_vec(),
+                laptop_transport_leaf_digest: laptop.leaf_digest(),
+                user_key_digest: openshell_crypto::sha256(&key.public_key_der()).unwrap(),
+            });
+            let mut store = Store::open(state.path()).unwrap();
+            store.commit(None, &invitation).unwrap();
+            store
+                .commit(Some(1), &Record::Enrollment(record.clone()))
+                .unwrap();
+            let laptop_trust = PeerTrust::new(
+                laptop.ca_der(),
+                laptop.leaf_digest(),
+                Some("laptop.tether.invalid"),
+            );
+            Self {
+                state,
+                record,
+                gateway,
+                laptop_trust,
+                key_pem,
+            }
+        }
+
+        fn key_path(&self) -> PathBuf {
+            staging::key_path(self.state.path())
+        }
+
+        fn resume(&self) -> JoinHandle<Result<ListenerStateRecord>> {
+            let state_dir = self.state.path().to_path_buf();
+            let mut store = Store::open(&state_dir).unwrap();
+            tokio::spawn(async move {
+                enroll_laptop(&mut store, InviteMode::Resume { state_dir }).await
+            })
+        }
+
+        fn frame(&self, operation: Operation) -> Frame {
+            frame(
+                operation,
+                Some(self.record.pairing_id),
+                Some(self.record.invitation_id),
+                Some(self.record.commit_receipt),
+                None,
+            )
+        }
+
+        /// Dial the resumed laptop as the gateway and read its first request.
+        async fn dial(&self) -> (Channel, Instant) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut channel = dial_until(
+                &self.record.listen_address,
+                &self.laptop_trust,
+                &self.gateway,
+                ChannelPurpose::Resume,
+                deadline,
+            )
+            .await;
+            let request = read_frame(&mut channel, deadline).await.unwrap();
+            assert_eq!(request.operation, Operation::CertificateRequest);
+            (channel, deadline)
+        }
+
+        /// Answer the resumed laptop with the saved commitment. Returns the
+        /// published receipt, or an error if the laptop stops first.
+        async fn commit(&self) -> Result<Frame> {
+            let (mut channel, deadline) = self.dial().await;
+            write_frame(&mut channel, &self.frame(Operation::Committed), deadline).await?;
+            let published = read_frame(&mut channel, deadline).await?;
+            write_frame(
+                &mut channel,
+                &self.frame(Operation::PublicationAcknowledged),
+                deadline,
+            )
+            .await?;
+            Ok(published)
+        }
+    }
+
+    // The guard for the process environment stays on one thread.
+    #[allow(clippy::future_not_send)]
+    async fn with_profiles(test: impl Future<Output = ()>) {
+        let user = owner_tempdir();
+        let system = owner_tempdir();
+        Box::pin(async_with_vars(
+            [
+                ("XDG_CONFIG_HOME", Some(user.path())),
+                ("OPENSHELL_SYSTEM_GATEWAY_DIR", Some(system.path())),
+            ],
+            test,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_unrecognized_key_is_kept() {
+        with_profiles(async {
+            let exports = owner_tempdir();
+            let state = owner_tempdir();
+            let key = staging::key_path(state.path());
+            std::fs::write(&key, "someone else's key").unwrap();
+            let export = exports.path().join("first.json");
+            let task = start_fresh(state.path(), export.clone()).await;
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the invitation replaced a key it does not own")
+                .unwrap();
+            let Err(error) = result else {
+                panic!("enrollment finished without a gateway");
+            };
+            assert!(error.to_string().contains("does not belong"), "{error}");
+            assert_eq!(std::fs::read_to_string(&key).unwrap(), "someone else's key");
+            assert!(!export.exists());
+            assert!(saved_record(state.path()).is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_claim_survives_failed_directory_sync() {
+        if nix::unistd::Uid::effective().is_root() {
+            // Directory permissions do not bind root, so the sync cannot fail.
+            return;
+        }
+        with_profiles(async {
+            let exports = owner_tempdir();
+            let state = owner_tempdir();
+            let export = exports.path().join("invitation.json");
+            let (listen_port, local_port) = free_ports().await;
+            let address = format!("127.0.0.1:{listen_port}");
+            let task = start_fresh_on(state.path(), export.clone(), listen_port, local_port);
+            wait_for_file(&export).await;
+            let (invitation_id, secret, laptop_ca, laptop_digest) = invitation_values(&export);
+            let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
+            let trust = PeerTrust::new(laptop_ca, laptop_digest, Some("laptop.tether.invalid"));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut channel = dial(&address, &trust, &gateway, ChannelPurpose::Claim, deadline)
+                .await
+                .unwrap();
+
+            // Renaming into the directory still works, but it cannot be opened
+            // for the sync that follows.
+            let mode = |mode| {
+                std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            };
+            mode(0o300);
+            let payload = openshell_tether::enrollment::ClaimPayload {
+                secret: BASE64.encode(secret),
+                gateway_transport_ca: BASE64.encode(gateway.ca_der()),
+                gateway_transport_leaf_digest: BASE64.encode(gateway.leaf_digest()),
+            };
+            let claim = frame(
+                Operation::Claim,
+                Some(PairId([9; 16])),
+                Some(invitation_id),
+                Some(gateway.leaf_digest()),
+                Some(serde_json::to_vec(&payload).unwrap()),
+            );
+            write_frame(&mut channel, &claim, deadline).await.unwrap();
+            // A claim that may not survive a crash is not acknowledged.
+            assert!(read_frame(&mut channel, deadline).await.is_err());
+            assert!(task.await.unwrap().is_err());
+            mode(0o700);
+
+            let Some(Record::Enrollment(claimed)) = saved_record(state.path()) else {
+                panic!("the claim was not installed");
+            };
+            assert_eq!(claimed.publication_phase, Phase::Claimed);
+            assert!(Path::new(&claimed.client_key_reference).exists());
+
+            // The same gateway can continue with the preserved key.
+            let mut store = Store::open(state.path()).unwrap();
+            let state_dir = state.path().to_path_buf();
+            let resumed = tokio::spawn(async move {
+                enroll_laptop(&mut store, InviteMode::Resume { state_dir }).await
+            });
+            let mut channel =
+                dial_until(&address, &trust, &gateway, ChannelPurpose::Resume, deadline).await;
+            let request = read_frame(&mut channel, deadline).await.unwrap();
+            assert_eq!(request.operation, Operation::CertificateRequest);
+            assert_eq!(request.data, Some(claimed.signing_request));
+            drop(channel);
+            assert!(resumed.await.unwrap().is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_key_is_removed_before_handoff() {
+        with_profiles(async {
+            let enrollment =
+                IssuedEnrollment::save("tether-handoff-demo", Phase::Committed, 1).await;
+
+            // A key that cannot be removed keeps the pairing out of the
+            // listener's hands, and the enrollment stays resumable.
+            let resumed = enrollment.resume();
+            let blocker = async {
+                let (mut channel, deadline) = enrollment.dial().await;
+                std::fs::remove_file(enrollment.key_path()).unwrap();
+                std::fs::create_dir(enrollment.key_path()).unwrap();
+                write_frame(
+                    &mut channel,
+                    &enrollment.frame(Operation::Committed),
+                    deadline,
+                )
+                .await
+                .unwrap();
+                read_frame(&mut channel, deadline).await
+            };
+            assert!(blocker.await.is_err());
+            let Err(error) = resumed.await.unwrap() else {
+                panic!("the pairing was handed over with its key in place");
+            };
+            assert!(format!("{error:?}").contains("user-key.pem"), "{error:?}");
+            assert!(matches!(
+                saved_record(enrollment.state.path()),
+                Some(Record::Enrollment(saved)) if saved.committed()
+            ));
+
+            // The profile is already published, so the retry only has to
+            // remove the key and save the pairing.
+            std::fs::remove_dir(enrollment.key_path()).unwrap();
+            std::fs::write(enrollment.key_path(), &enrollment.key_pem).unwrap();
+            let resumed = enrollment.resume();
+            enrollment.commit().await.unwrap();
+            resumed.await.unwrap().unwrap();
+            assert!(!enrollment.key_path().exists());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_leftover_key_is_reconciled() {
+        with_profiles(async {
+            let enrollment =
+                IssuedEnrollment::save("tether-leftover-demo", Phase::Committed, 1).await;
+            let listener = ListenerStateRecord {
+                generation: 3,
+                ..listener_state(&enrollment.record)
+            };
+            Store::open(enrollment.state.path())
+                .unwrap()
+                .commit(Some(2), &Record::ListenerState(listener.clone()))
+                .unwrap();
+
+            // A key left next to a published pairing is removed by both ways
+            // to start the listener.
+            let resumed = enrollment.resume().await.unwrap().unwrap();
+            assert_eq!(resumed.pairing_id, listener.pairing_id);
+            assert!(!enrollment.key_path().exists());
+            for (contents, kept) in [
+                (enrollment.key_pem.as_str(), false),
+                ("someone else's key", true),
+            ] {
+                std::fs::write(enrollment.key_path(), contents).unwrap();
+                let store = Store::open(enrollment.state.path()).unwrap();
+                let listening = tokio::spawn(super::super::listener::run_listener(store));
+                // The listener binds its local endpoint after the cleanup.
+                let local = enrollment.record.local_address.as_str();
+                let started = tokio::time::timeout(Duration::from_secs(10), async {
+                    while connect_tcp_nodelay_best_effort(local).await.is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert!(started.is_ok(), "the listener did not start");
+                listening.abort();
+                let _ = listening.await;
+                assert_eq!(enrollment.key_path().exists(), kept);
+                let _ = std::fs::remove_file(enrollment.key_path());
+            }
+        })
         .await;
     }
 }
