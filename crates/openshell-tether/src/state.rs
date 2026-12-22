@@ -259,6 +259,40 @@ impl EnrollmentRecord {
     }
 }
 
+/// The identity a gateway claims an invitation with.
+///
+/// The laptop pins this identity when it accepts the claim, so the gateway
+/// saves it before it sends one and claims the same invitation only with it.
+/// An attempt is kept apart from [`Record`]: it proves nothing about the
+/// laptop and is no pairing to report, dial, admit or withdraw.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EnrollmentAttempt {
+    #[serde(with = "fixed")]
+    pub invitation_id: Digest,
+    pub pairing_id: PairId,
+    #[serde(with = "binary")]
+    pub gateway_transport_ca: Vec<u8>,
+    pub gateway_transport_identity: StoredTransportIdentity,
+}
+
+impl EnrollmentAttempt {
+    pub fn validate(&self) -> Result<(), StateError> {
+        nonempty_digest(&self.invitation_id)?;
+        nonempty_bytes(&self.gateway_transport_ca)?;
+        nonempty_identity(&self.gateway_transport_identity)
+    }
+
+    /// The transport identity, complete enough to repeat the claim.
+    pub fn transport(
+        &self,
+    ) -> Result<crate::transport::TransportIdentity, crate::transport::TransportError> {
+        Ok(
+            crate::transport::TransportIdentity::try_from(&self.gateway_transport_identity)?
+                .with_ca(self.gateway_transport_ca.clone()),
+        )
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GrantRecord {
     pub pairing_id: PairId,

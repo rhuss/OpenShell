@@ -16,11 +16,14 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
-use crate::state::{Record, RevocationRecord, STATE_VERSION, StateError, validate_transition};
+use crate::state::{
+    EnrollmentAttempt, Record, RevocationRecord, STATE_VERSION, StateError, validate_transition,
+};
 use crate::wire::Generation;
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const STATE_FILE: &str = "state.json";
+const ATTEMPT_FILE: &str = "enrollment-attempt.json";
 const LOCK_FILE: &str = ".lock";
 
 type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -52,6 +55,12 @@ struct StoredRecord {
     version: u8,
     generation: Generation,
     record: Record,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredAttempt {
+    version: u8,
+    attempt: EnrollmentAttempt,
 }
 
 pub struct Store {
@@ -135,6 +144,39 @@ impl Store {
         Ok(generation)
     }
 
+    /// The gateway identity saved for an invitation that has no grant yet.
+    pub fn attempt(&self) -> Result<Option<EnrollmentAttempt>> {
+        let Some(bytes) = read_private_file(&self.directory.join(ATTEMPT_FILE))? else {
+            return Ok(None);
+        };
+        let stored = serde_json::from_slice::<StoredAttempt>(&bytes)
+            .map_err(|_| StoreError::MalformedState)?;
+        if stored.version != STATE_VERSION {
+            return Err(StoreError::MalformedState);
+        }
+        stored.attempt.validate()?;
+        Ok(Some(stored.attempt))
+    }
+
+    /// Durably save `attempt`, replacing the one for an earlier invitation.
+    pub fn save_attempt(&mut self, attempt: &EnrollmentAttempt) -> Result<()> {
+        attempt.validate()?;
+        let bytes = serde_json::to_vec(&StoredAttempt {
+            version: STATE_VERSION,
+            attempt: attempt.clone(),
+        })
+        .map_err(|_| StoreError::MalformedState)?;
+        self.write_file(&self.directory.join(ATTEMPT_FILE), &bytes)
+    }
+
+    /// Remove the saved attempt once a grant holds its identity.
+    pub fn clear_attempt(&mut self) -> Result<()> {
+        match std::fs::remove_file(self.directory.join(ATTEMPT_FILE)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Finish making the installed record durable.
     pub fn sync(&self) -> Result<()> {
         sync_directory(&self.directory)
@@ -179,19 +221,9 @@ impl Store {
     }
 
     fn read_stored(&self) -> Result<Option<StoredRecord>> {
-        let path = self.state_path();
-        if !path.exists() {
+        let Some(bytes) = read_private_file(&self.state_path())? else {
             return Ok(None);
-        }
-        validate_private_file(&path)?;
-        let metadata = std::fs::metadata(&path)?;
-        if metadata.len() > MAX_STATE_BYTES {
-            return Err(StoreError::MalformedState);
-        }
-        let mut bytes = Vec::new();
-        File::open(&path)?
-            .take(MAX_STATE_BYTES)
-            .read_to_end(&mut bytes)?;
+        };
         let stored = serde_json::from_slice::<StoredRecord>(&bytes)
             .map_err(|_| StoreError::MalformedState)?;
         if stored.version != STATE_VERSION || stored.generation == 0 {
@@ -240,9 +272,12 @@ impl Store {
         if bytes.is_empty() {
             return Ok(());
         }
+        self.write_file(&self.state_path(), bytes)
+    }
+
+    fn write_file(&self, destination: &Path, bytes: &[u8]) -> Result<()> {
         let temporary = self.temporary_path();
-        let result =
-            write_temporary_then_rename(&temporary, &self.state_path(), &self.directory, bytes);
+        let result = write_temporary_then_rename(&temporary, destination, &self.directory, bytes);
         if result.is_err() && temporary.exists() {
             let _ = std::fs::remove_file(&temporary);
         }
@@ -301,6 +336,22 @@ fn directory_error(error: OwnerOnlyDirError) -> StoreError {
         }
         OwnerOnlyDirError::Io(error) => StoreError::Io(error),
     }
+}
+
+/// Read a bounded owner-only file, or `None` if it does not exist.
+fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    validate_private_file(path)?;
+    if std::fs::metadata(path)?.len() > MAX_STATE_BYTES {
+        return Err(StoreError::MalformedState);
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_STATE_BYTES)
+        .read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 fn validate_private_file(path: &Path) -> Result<()> {

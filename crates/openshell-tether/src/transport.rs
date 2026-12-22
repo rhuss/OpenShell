@@ -132,6 +132,13 @@ impl TransportIdentity {
         })
     }
 
+    /// Add the public CA certificate that a claim presents to the peer.
+    #[must_use]
+    pub fn with_ca(mut self, ca_der: Vec<u8>) -> Self {
+        self.ca_der = ca_der;
+        self
+    }
+
     #[must_use]
     pub fn ca_der(&self) -> &[u8] {
         &self.ca_der
