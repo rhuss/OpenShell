@@ -134,6 +134,30 @@ async fn enroll_gateway_with_transport(
     addresses: Routes,
     gateway_transport: TransportIdentity,
 ) -> Result<GrantRecord> {
+    let record = invitation.record.clone();
+    let grant = exchange_enrollment(
+        store,
+        approval,
+        invitation,
+        addresses.clone(),
+        gateway_transport,
+    )
+    .await?;
+    // A resumed grant still lists the addresses of an earlier approval.
+    let mut store = store.lock().await;
+    let current = enrollment_grant(&store, approval, &record)?
+        .filter(|current| current.commit_receipt == grant.commit_receipt)
+        .ok_or_else(|| Error::config("tether enrollment changed before it was approved"))?;
+    super::save_addresses(&mut store, current, addresses)
+}
+
+async fn exchange_enrollment(
+    store: &Mutex<Store>,
+    approval: &Approval,
+    invitation: GatewayInvitation,
+    addresses: Routes,
+    gateway_transport: TransportIdentity,
+) -> Result<GrantRecord> {
     let record = invitation.record;
     let existing = enrollment_grant(&*store.lock().await, approval, &record)?;
     if let Some(grant) = &existing
@@ -921,6 +945,8 @@ mod tests {
         assert_eq!(grant.commit_receipt, second_receipt);
         assert_eq!(grant.issued_leaf_digest, first_leaf);
         assert_eq!(grant.issued_leaf_digest, second_leaf);
+        // Each approval lists another address; the last one is saved.
+        assert_eq!(grant.addresses, routes.addresses());
 
         let (address, resumed) = spawn_laptop(
             laptop,
@@ -933,9 +959,15 @@ mod tests {
         )
         .await;
         let routes = Routes::parse(&[address]).unwrap();
-        let retry = enroll_gateway_with_transport(&store, &approved, invitation, routes, gateway)
-            .await
-            .unwrap();
+        let retry =
+            enroll_gateway_with_transport(&store, &approved, invitation, routes.clone(), gateway)
+                .await
+                .unwrap();
+        assert_eq!(retry.addresses, routes.addresses());
+        assert!(matches!(
+            store.lock().await.read().unwrap(),
+            Some(Record::Grant(saved)) if saved == retry
+        ));
         assert_eq!(retry.pairing_id, grant.pairing_id);
         assert_eq!(retry.commit_receipt, grant.commit_receipt);
         assert_eq!(retry.issued_leaf_digest, grant.issued_leaf_digest);

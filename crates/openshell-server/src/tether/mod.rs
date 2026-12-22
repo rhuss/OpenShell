@@ -345,8 +345,8 @@ fn approval_inputs(state: &ServerState, frame: &Frame) -> Result<ApprovalInputs>
 
 fn update_addresses(store: &mut Store, frame: &Frame) -> Result<GrantRecord> {
     let input: AddressUpdateRequest = control_payload(frame)?;
-    let addresses = Routes::parse(&input.addresses)?.into_inner();
-    let Some(Record::Grant(mut grant)) = store.read().map_err(store_error)? else {
+    let addresses = Routes::parse(&input.addresses)?;
+    let Some(Record::Grant(grant)) = store.read().map_err(store_error)? else {
         return Err(Error::config("tether address update requires a grant"));
     };
     if grant.phase == Phase::RevocationPending
@@ -359,6 +359,17 @@ fn update_addresses(store: &mut Store, frame: &Frame) -> Result<GrantRecord> {
             "tether address update does not match the current grant",
         ));
     }
+    save_addresses(store, grant, addresses)
+}
+
+/// Replace the destinations of the saved `grant`. The caller notifies the
+/// worker.
+fn save_addresses(
+    store: &mut Store,
+    mut grant: GrantRecord,
+    addresses: Routes,
+) -> Result<GrantRecord> {
+    let addresses = addresses.into_inner();
     if addresses != grant.addresses {
         let expected = grant.generation;
         grant.generation += 1;
