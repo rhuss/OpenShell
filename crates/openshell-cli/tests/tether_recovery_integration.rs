@@ -125,7 +125,9 @@ async fn fresh_ssh(fixture: &Fixture) -> Result<()> {
     let mut line = String::new();
     timeout(Duration::from_secs(10), output.read_line(&mut line)).await??;
     assert_eq!(line, "recovered\n");
-    child.kill().await?;
+    drop(input);
+    let status = timeout(Duration::from_secs(10), child.wait()).await??;
+    ensure!(status.success(), "SSH ended with {status}");
     Ok(())
 }
 
