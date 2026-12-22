@@ -107,6 +107,27 @@ async fn sync_guest_clock() -> Result<()> {
     Ok(())
 }
 
+/// Reboot the guest and wait until its next boot session accepts SSH.
+async fn reboot_guest() -> Result<()> {
+    const BOOT_SESSION: &str = "sysctl -n kern.bootsessionuuid";
+    let before = shell(BOOT_SESSION).await?;
+    // The connection can close before the command reports its status.
+    let _ = remote(&["sudo", "-n", "/sbin/shutdown", "-r", "now"]).await;
+    timeout(Duration::from_mins(4), async {
+        loop {
+            if let Ok(session) = shell(BOOT_SESSION).await
+                && session != before
+            {
+                return;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .context("the guest did not reboot")?;
+    sync_guest_clock().await
+}
+
 async fn reconnect(deadline: Duration) -> Result<()> {
     timeout(deadline, async {
         loop {
@@ -274,8 +295,10 @@ PLIST
     "#)).await?;
     let _ = enrollment.wait().await;
     let began = Instant::now();
-    shell(&format!("sudo -n launchctl bootstrap system {PLIST}")).await?;
+    reboot_guest().await?;
+    let ready = Instant::now();
     reconnect(Duration::from_secs(150)).await?;
+    let recovered = ready.elapsed();
     let status = shell(&format!("sudo -n -u daemon {ROOT}/openshell tether status --state-dir {ROOT}/state -o json; stat -f '%Su' /dev/console")).await?;
     ensure!(
         status.contains("\"connected\"") && status.ends_with("root\n"),
@@ -283,7 +306,8 @@ PLIST
     );
     fresh_guest_ssh().await?;
     eprintln!(
-        "macOS guest pre-login LaunchDaemon authenticated after {:.3}s including reboot",
+        "macOS guest pre-login LaunchDaemon authenticated {:.3}s after the rebooted guest accepted SSH, {:.3}s including reboot and fresh SSH",
+        recovered.as_secs_f64(),
         began.elapsed().as_secs_f64()
     );
     shell("cd $HOME/tether-acceptance; shasum -a 256 -c before.sha").await?;
