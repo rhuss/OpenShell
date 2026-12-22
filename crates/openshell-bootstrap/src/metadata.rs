@@ -16,7 +16,7 @@ mod client_profile;
 #[cfg(unix)]
 pub use client_profile::{
     ClientMaterial, ProfileReservation, StagedProfile, load_client_material,
-    reserve_client_profile, stage_reserved_client_profile,
+    reserve_client_profile, stage_reserved_client_profile, sync_client_profile,
 };
 
 /// Gateway metadata stored for CLI endpoint resolution and authentication.

@@ -107,6 +107,10 @@ fn begin_attempt(
     if let Some(attempt) = saved_attempt(store, invitation)?
         && attempt.gateway_transport_identity == identity
     {
+        // The earlier approval may have stopped before its save was durable.
+        store
+            .sync()
+            .map_err(|error| Error::config(format!("failed to save tether enrollment: {error}")))?;
         return Ok((attempt.pairing_id, true));
     }
     let pairing_id = openshell_crypto::random_bytes::<16>()
@@ -1183,6 +1187,48 @@ mod tests {
         let saved = TransportIdentity::try_from(&grant.gateway_transport_identity).unwrap();
         assert_eq!(saved.leaf_digest(), claimed.gateway_leaf_digest);
         assert!(store.lock().await.attempt().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn tether_claim_waits_for_a_durable_attempt() {
+        if rustix::process::geteuid().is_root() {
+            // Directory permissions do not bind root, so the sync cannot fail.
+            return;
+        }
+        let directory = owner_tempdir();
+        let mode = |mode| {
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        };
+        let store = Mutex::new(Store::open(directory.path()).unwrap());
+        let (invitation, approved, _, laptop, _) = test_material();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routes = Routes::parse(&[listener.local_addr().unwrap().to_string()]).unwrap();
+
+        // Renaming into the directory still works, but it cannot be opened for
+        // the sync that follows. Neither approval may contact the laptop.
+        mode(0o300);
+        for _ in 0..2 {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                enroll_gateway(&store, &approved, invitation.clone(), routes.clone()),
+            )
+            .await
+            .expect("the gateway dialed with an identity it could lose");
+            assert!(result.is_err());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        mode(0o700);
+        let attempt = store.lock().await.attempt().unwrap().unwrap();
+        let (_, claimed) = tokio::join!(
+            enroll_gateway(&store, &approved, invitation, routes),
+            claim_and_disappear(listener, &laptop),
+        );
+        assert_eq!(claimed.pairing_id, attempt.pairing_id);
     }
 
     #[tokio::test]

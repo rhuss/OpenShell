@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_bootstrap::{
     ClientMaterial, ProfileReservation, StagedProfile, get_gateway_metadata, load_client_material,
-    reserve_client_profile, stage_reserved_client_profile,
+    reserve_client_profile, stage_reserved_client_profile, sync_client_profile,
 };
 use openshell_crypto::pki::{
     KeyPair, certificate_der_from_pem, certificate_matches_key, verify_dedicated_client_certificate,
@@ -26,7 +26,7 @@ use openshell_tether::transport::{
 };
 use openshell_tether::wire::{Frame, Operation, PairId, Phase};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
@@ -90,10 +90,17 @@ async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<Liste
         .into_diagnostic()
         .wrap_err("failed to fingerprint the dedicated user key")?;
     // The saved invitation accounts for the new key, so the key of the
-    // enrollment it replaces goes first and the new one follows it.
-    staging::clear(store)?;
-    let invitation = invite(store, &input.invitation_path, user_key_digest)
-        .map_err(|error| miette!("failed to create the tether invitation: {error}"))?;
+    // enrollment it replaces makes room first and the new one follows it.
+    let replaced = store.generation().into_diagnostic()?;
+    staging::retire(store)?;
+    let invitation = invite(store, &input.invitation_path, user_key_digest);
+    if matches!(store.generation(), Ok(current) if current == replaced) {
+        // Nothing was replaced, and the enrollment may still be resumable.
+        staging::restore(&staging::key_path(&input.state_dir))?;
+    }
+    let invitation =
+        invitation.map_err(|error| miette!("failed to create the tether invitation: {error}"))?;
+    staging::discard_retired(&input.state_dir)?;
     let mut staged_key = StagedKey::write(&input.state_dir, &user_key).inspect_err(|_| {
         let _ = std::fs::remove_file(&input.invitation_path);
     })?;
@@ -203,6 +210,7 @@ async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<List
         verify_profile(&enrollment, local_address.port(), &material)?;
         (key, Some(material))
     } else {
+        staging::restore(Path::new(&enrollment.client_key_reference))?;
         let key_pem = std::fs::read_to_string(&enrollment.client_key_reference)
             .into_diagnostic()
             .wrap_err("the protected staging key is missing; revoke this enrollment and start a fresh one")?;
@@ -479,6 +487,8 @@ async fn publish_and_confirm(
         context.profile = Some(material);
     } else if let Some(profile) = context.profile.as_ref() {
         verify_profile(context.enrollment, local_port_value, profile)?;
+        sync_client_profile(&context.enrollment.profile_name)
+            .wrap_err("failed to save the tether gateway profile")?;
     }
     // The published profile holds the key now. The listener state may be handed
     // to another account, so it is saved only once the staged copy is gone.
@@ -797,7 +807,6 @@ mod tests {
     use openshell_tether::transport::{TransportError, dial};
     use openshell_tether::wire::Side;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use temp_env::async_with_vars;
     use tokio::task::JoinHandle;
 
@@ -1688,10 +1697,30 @@ mod tests {
                 Some(Record::Enrollment(saved)) if saved.committed()
             ));
 
-            // The profile is already published, so the retry only has to
-            // remove the key and save the pairing.
             std::fs::remove_dir(enrollment.key_path()).unwrap();
             std::fs::write(enrollment.key_path(), &enrollment.key_pem).unwrap();
+
+            // The profile is already published, but its publication may have
+            // been cut short. The staged key is the only other copy, so it
+            // stays until the profile is known to survive a crash.
+            if !nix::unistd::Uid::effective().is_root() {
+                let gateways = std::env::var_os("XDG_CONFIG_HOME")
+                    .map(|config| Path::new(&config).join("openshell/gateways"))
+                    .unwrap();
+                let mode = |mode| {
+                    std::fs::set_permissions(&gateways, std::fs::Permissions::from_mode(mode))
+                        .unwrap();
+                };
+                mode(0o300);
+                let resumed = enrollment.resume();
+                let committed = enrollment.commit().await;
+                mode(0o700);
+                assert!(committed.is_err());
+                assert!(resumed.await.unwrap().is_err());
+                assert!(enrollment.key_path().exists());
+            }
+
+            // The retry only has to remove the key and save the pairing.
             let resumed = enrollment.resume();
             enrollment.commit().await.unwrap();
             resumed.await.unwrap().unwrap();
@@ -1713,6 +1742,12 @@ mod tests {
                 .unwrap()
                 .commit(Some(2), &Record::ListenerState(listener.clone()))
                 .unwrap();
+
+            // Revoking the pairing removes its key, which the withdrawal could
+            // not account for later.
+            staging::discard_revoked(enrollment.state.path()).unwrap();
+            assert!(!enrollment.key_path().exists());
+            std::fs::write(enrollment.key_path(), &enrollment.key_pem).unwrap();
 
             // A key left next to a published pairing is removed by both ways
             // to start the listener.
@@ -1785,6 +1820,34 @@ mod tests {
                 enrollment.record.commit_receipt
             );
             assert!(get_gateway_metadata("tether-lost-commit-demo").is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_failed_invitation_keeps_the_recoverable_enrollment() {
+        with_profiles(async {
+            let enrollment = IssuedEnrollment::save("tether-kept-key-demo", Phase::Issued, 1).await;
+
+            // Repeating the original command fails, because its invitation file
+            // still exists. The saved enrollment can still be resumed.
+            let exports = owner_tempdir();
+            let export = exports.path().join("invitation.json");
+            std::fs::write(&export, "the first invitation").unwrap();
+            let task = start_fresh(enrollment.state.path(), export).await;
+            assert!(task.await.unwrap().is_err());
+            assert!(matches!(
+                saved_record(enrollment.state.path()),
+                Some(Record::Enrollment(saved)) if saved == enrollment.record
+            ));
+            assert_eq!(
+                std::fs::read_to_string(enrollment.key_path()).unwrap(),
+                enrollment.key_pem
+            );
+
+            let resumed = enrollment.resume();
+            enrollment.commit().await.unwrap();
+            resumed.await.unwrap().unwrap();
         })
         .await;
     }
