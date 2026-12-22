@@ -7,7 +7,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use openshell_core::{Error, Result};
 use openshell_tether::enrollment::{ClaimPayload, EnrollmentError, GrantPayload, read_reply};
 use openshell_tether::routes::Routes;
-use openshell_tether::state::{GrantRecord, InvitationRecord, Record, StoredTransportIdentity};
+use openshell_tether::state::{
+    EnrollmentAttempt, GrantRecord, InvitationRecord, Record, StoredTransportIdentity,
+};
 use openshell_tether::store::Store;
 use openshell_tether::transport::{
     ChannelPurpose, PeerTrust, TransportIdentity, candidate_deadline, dial,
@@ -34,13 +36,17 @@ pub async fn enroll_gateway(
     invitation: GatewayInvitation,
     addresses: Routes,
 ) -> Result<GrantRecord> {
-    let saved = enrollment_grant(&*store.lock().await, approval, &invitation.record)?;
-    let gateway_transport = saved
-        .map_or_else(
-            || TransportIdentity::generate(Side::Gateway),
-            |grant| TransportIdentity::try_from(&grant.gateway_transport_identity),
-        )
-        .map_err(|error| Error::config(format!("invalid gateway transport identity: {error}")))?;
+    let gateway_transport = {
+        let store = store.lock().await;
+        if let Some(grant) = enrollment_grant(&store, approval, &invitation.record)? {
+            TransportIdentity::try_from(&grant.gateway_transport_identity)
+        } else if let Some(attempt) = saved_attempt(&store, &invitation.record)? {
+            attempt.transport()
+        } else {
+            TransportIdentity::generate(Side::Gateway)
+        }
+        .map_err(|error| Error::config(format!("invalid gateway transport identity: {error}")))?
+    };
     enroll_gateway_with_transport(store, approval, invitation, addresses, gateway_transport).await
 }
 
@@ -77,6 +83,46 @@ fn enrollment_grant(
     }
 }
 
+/// The identity saved by an earlier approval of the same invitation.
+fn saved_attempt(
+    store: &Store,
+    invitation: &InvitationRecord,
+) -> Result<Option<EnrollmentAttempt>> {
+    Ok(store
+        .attempt()
+        .map_err(store_error)?
+        .filter(|attempt| attempt.invitation_id == invitation.invitation_id))
+}
+
+/// Save the identity that claims `invitation` before the claim is sent.
+///
+/// Returns its pairing ID and whether an earlier approval may already have
+/// sent the same claim.
+fn begin_attempt(
+    store: &mut Store,
+    invitation: &InvitationRecord,
+    gateway_transport: &TransportIdentity,
+) -> Result<(PairId, bool)> {
+    let identity = StoredTransportIdentity::from(gateway_transport);
+    if let Some(attempt) = saved_attempt(store, invitation)?
+        && attempt.gateway_transport_identity == identity
+    {
+        return Ok((attempt.pairing_id, true));
+    }
+    let pairing_id = openshell_crypto::random_bytes::<16>()
+        .map(PairId)
+        .map_err(|error| Error::config(format!("failed to create pairing ID: {error}")))?;
+    store
+        .save_attempt(&EnrollmentAttempt {
+            invitation_id: invitation.invitation_id,
+            pairing_id,
+            gateway_transport_ca: gateway_transport.ca_der().to_vec(),
+            gateway_transport_identity: identity,
+        })
+        .map_err(|error| Error::config(format!("failed to save tether enrollment: {error}")))?;
+    Ok((pairing_id, false))
+}
+
 async fn enroll_gateway_with_transport(
     store: &Mutex<Store>,
     approval: &Approval,
@@ -98,14 +144,12 @@ async fn enroll_gateway_with_transport(
         return Err(Error::config("tether invitation has expired"));
     }
 
-    let pairing_id = existing.as_ref().map_or_else(
-        || {
-            openshell_crypto::random_bytes::<16>()
-                .map(PairId)
-                .map_err(|error| Error::config(format!("failed to create pairing ID: {error}")))
-        },
-        |grant| Ok(grant.pairing_id),
-    )?;
+    // The laptop pins the identity in the first claim it accepts, and it may
+    // have accepted one even if this gateway stopped right after sending it.
+    let (pairing_id, mut claim_attempted) = match &existing {
+        Some(grant) => (grant.pairing_id, false),
+        None => begin_attempt(&mut *store.lock().await, &record, &gateway_transport)?,
+    };
     let trust = PeerTrust::new(
         record.laptop_transport_ca.clone(),
         record.laptop_transport_leaf_digest,
@@ -114,7 +158,6 @@ async fn enroll_gateway_with_transport(
     let claim = existing
         .is_none()
         .then(|| claim_frame(&record, &invitation.secret, &gateway_transport, pairing_id));
-    let mut claim_attempted = false;
     let mut claim_accepted = existing.is_some();
     let mut last_error = None;
     for address in addresses.addresses() {
@@ -349,6 +392,10 @@ fn issue_and_stage_grant(
     store
         .commit(expected, &Record::Grant(grant.clone()))
         .map_err(|error| Error::config(format!("failed to stage tether grant: {error}")))?;
+    // The grant holds the identity now and takes precedence over the attempt.
+    if let Err(error) = store.clear_attempt() {
+        tracing::warn!(%error, "failed to remove the finished tether claim");
+    }
     crate::auth::audit::tether_event(
         grant.pairing_id,
         crate::auth::audit::TetherEvent::CredentialIssued {
@@ -1017,5 +1064,159 @@ mod tests {
             store.lock().await.read().unwrap(),
             Some(Record::Grant(saved)) if saved.pairing_id == grant.pairing_id
         ));
+    }
+
+    /// A laptop that saved a claim: the gateway identity it pinned and the
+    /// pairing it belongs to.
+    struct SavedClaim {
+        trust: PeerTrust,
+        gateway_leaf_digest: [u8; 32],
+        pairing_id: PairId,
+    }
+
+    /// Accept one claim, acknowledge it, and disappear before the gateway can
+    /// continue.
+    async fn claim_and_disappear(
+        listener: tokio::net::TcpListener,
+        laptop: &TransportIdentity,
+    ) -> SavedClaim {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        // A gateway that sent this claim before looks for a claimed enrollment
+        // first. This laptop has none, so that attempt fails.
+        let mut channel = loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            if let Ok(channel) = accept(socket, None, laptop, ChannelPurpose::Claim, deadline).await
+            {
+                break channel;
+            }
+        };
+        let request = read_frame(&mut channel).await.unwrap();
+        let payload: ClaimPayload =
+            serde_json::from_slice(request.data.as_deref().unwrap()).unwrap();
+        let ca = BASE64.decode(payload.gateway_transport_ca).unwrap();
+        let gateway_leaf_digest = request.receipt.unwrap();
+        assert_eq!(
+            payload.gateway_transport_leaf_digest,
+            BASE64.encode(gateway_leaf_digest)
+        );
+        let accepted = frame(
+            Operation::ClaimAccepted,
+            request.pair_id,
+            request.enrollment_id,
+            request.receipt,
+            None,
+        );
+        write_frame(&mut channel, &accepted).await.unwrap();
+        SavedClaim {
+            trust: PeerTrust::new(ca, gateway_leaf_digest, None),
+            gateway_leaf_digest,
+            pairing_id: request.pair_id.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tether_claimed_identity_survives_gateway_restart() {
+        let directory = owner_tempdir();
+        let (invitation, approved, signing_request, laptop, _) = test_material();
+
+        // The laptop saves the claim, and the gateway stops before its first
+        // grant is written.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routes = Routes::parse(&[listener.local_addr().unwrap().to_string()]).unwrap();
+        let store = Mutex::new(Store::open(directory.path()).unwrap());
+        let (first, claimed) = tokio::join!(
+            enroll_gateway(&store, &approved, invitation.clone(), routes),
+            claim_and_disappear(listener, &laptop),
+        );
+        assert!(first.is_err());
+        // The unfinished attempt is no pairing.
+        assert!(store.lock().await.read().unwrap().is_none());
+        assert_eq!(store.lock().await.generation().unwrap(), None);
+        let attempt = store.lock().await.attempt().unwrap().unwrap();
+        assert_eq!(attempt.pairing_id, claimed.pairing_id);
+        drop(store);
+
+        // Approving the same invitation again continues that claim.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routes = Routes::parse(&[listener.local_addr().unwrap().to_string()]).unwrap();
+        let invitation_id = invitation.record.invitation_id;
+        let resume = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut channel = accept(
+                socket,
+                Some(&claimed.trust),
+                &laptop,
+                ChannelPurpose::Resume,
+                deadline,
+            )
+            .await
+            .map_err(|error| format!("the claiming gateway changed its identity: {error}"))?;
+            let reply = |operation, receipt, data| {
+                frame(
+                    operation,
+                    Some(claimed.pairing_id),
+                    Some(invitation_id),
+                    receipt,
+                    data,
+                )
+            };
+            let request = reply(Operation::CertificateRequest, None, Some(signing_request));
+            write_frame(&mut channel, &request).await.unwrap();
+            let grant = read_frame(&mut channel).await.unwrap();
+            assert_eq!(grant.operation, Operation::Grant);
+            let prepared = reply(Operation::Prepared, grant.receipt, None);
+            write_frame(&mut channel, &prepared).await.unwrap();
+            let committed = read_frame(&mut channel).await.unwrap();
+            assert_eq!(committed.operation, Operation::Committed);
+            Ok::<_, String>(())
+        };
+        let store = Mutex::new(Store::open(directory.path()).unwrap());
+        let (second, resumed) = tokio::join!(
+            enroll_gateway(&store, &approved, invitation, routes),
+            resume,
+        );
+        resumed.unwrap();
+        let grant = second.unwrap();
+        assert_eq!(grant.pairing_id, claimed.pairing_id);
+        assert_eq!(grant.phase, Phase::Committed);
+        let saved = TransportIdentity::try_from(&grant.gateway_transport_identity).unwrap();
+        assert_eq!(saved.leaf_digest(), claimed.gateway_leaf_digest);
+        assert!(store.lock().await.attempt().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn tether_attempt_belongs_to_one_invitation() {
+        let directory = owner_tempdir();
+        let store = Mutex::new(Store::open(directory.path()).unwrap());
+        let (first, approved, _, laptop, _) = test_material();
+        let mut second = first.clone();
+        second.record.invitation_id = [7; 32];
+
+        // An unreachable laptop leaves the attempt in place, and only another
+        // invitation replaces it.
+        let mut attempts = Vec::new();
+        for invitation in [&first, &first, &second] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let routes = Routes::parse(&[listener.local_addr().unwrap().to_string()]).unwrap();
+            let (result, claimed) = tokio::join!(
+                enroll_gateway(&store, &approved, invitation.clone(), routes),
+                claim_and_disappear(listener, &laptop),
+            );
+            assert!(result.is_err());
+            attempts.push((claimed.pairing_id, claimed.gateway_leaf_digest));
+        }
+        assert_eq!(attempts[0], attempts[1]);
+        assert_ne!(attempts[1].0, attempts[2].0);
+        assert_ne!(attempts[1].1, attempts[2].1);
+        let mut store = store.into_inner();
+        assert_eq!(store.attempt().unwrap().unwrap().invitation_id, [7; 32]);
+
+        // The attempt is nothing the gateway could report, dial or withdraw.
+        assert!(super::super::dialable_grant(&store).unwrap().is_none());
+        assert!(!super::super::delivery_owed(&store, attempts[2].0));
+        let revoke = frame(Operation::Revoke, Some(attempts[2].0), None, None, None);
+        assert!(openshell_tether::control::revoke_stopped(&mut store, revoke).is_err());
+        assert!(store.read().unwrap().is_none());
     }
 }
