@@ -10,7 +10,8 @@ use openshell_bootstrap::{
     reserve_client_profile, stage_reserved_client_profile, sync_client_profile,
 };
 use openshell_crypto::pki::{
-    KeyPair, certificate_der_from_pem, certificate_matches_key, verify_dedicated_client_certificate,
+    KeyPair, certificate_der_from_pem, certificate_expiry_ms, certificate_matches_key,
+    verify_dedicated_client_certificate,
 };
 use openshell_tether::diagnostics::{utc_now_ms, wait_until_ms};
 use openshell_tether::enrollment::{
@@ -24,7 +25,7 @@ use openshell_tether::store::Store;
 use openshell_tether::transport::{
     CANDIDATE_BUDGET, Channel, ChannelPurpose, PeerTrust, TransportIdentity, accept,
 };
-use openshell_tether::wire::{Frame, Operation, PairId, Phase};
+use openshell_tether::wire::{Frame, Operation, PairId, Phase, RevocationStatus};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -65,6 +66,8 @@ pub async fn enroll_laptop(store: &mut Store, mode: InviteMode) -> Result<Listen
 }
 
 async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<ListenerStateRecord> {
+    // The listener binds this socket only after enrollment. Fail before one.
+    openshell_tether::control::socket_path(&input.state_dir).into_diagnostic()?;
     let listen_address = parse_network_address(&input.listen_address, input.allow_wildcard)?;
     let local_address = parse_local_address(&input.local_address, listen_address.port())?;
     let now = utc_now_ms().ok_or_else(|| miette!("system time is invalid"))?;
@@ -92,6 +95,11 @@ async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<Liste
     // The saved invitation accounts for the new key, so the key of the
     // enrollment it replaces makes room first and the new one follows it.
     let replaced = store.generation().into_diagnostic()?;
+    let commitment_unknown = matches!(
+        store.read().into_diagnostic()?,
+        Some(Record::Enrollment(enrollment))
+            if enrollment.commitment_unknown() && now < enrollment.credential_expires_at_ms
+    );
     staging::retire(store)?;
     let invitation = invite(store, &input.invitation_path, user_key_digest);
     if matches!(store.generation(), Ok(current) if current == replaced) {
@@ -105,10 +113,15 @@ async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<Liste
         let _ = std::fs::remove_file(&input.invitation_path);
     })?;
     let key_path = staged_key.path().to_path_buf();
+    if commitment_unknown {
+        eprintln!(
+            "The gateway may have committed the enrollment that this invitation replaces. Ask its owner to run openshell tether revoke on the gateway host before approving this invitation."
+        );
+    }
     eprintln!(
-        "Tether invitation written to {} and expires at Unix time {}.",
+        "Tether invitation written to {} and expires at {}.",
         input.invitation_path.display(),
-        invitation.record.expires_at_ms / 1000
+        jiff::Timestamp::from_millisecond(invitation.record.expires_at_ms).into_diagnostic()?
     );
     eprintln!(
         "Laptop SHA-256 fingerprint: {}\nRead this fingerprint to the gateway owner. Approve only if tether approve shows the same value.",
@@ -176,14 +189,32 @@ async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<List
         .sync()
         .into_diagnostic()
         .wrap_err("failed to save the tether enrollment")?;
-    if let Record::ListenerState(saved) = record {
-        staging::reconcile_published(&state_dir, &saved)?;
-        return Ok(saved);
-    }
-    let Record::Enrollment(mut enrollment) = record else {
-        return Err(miette!(
-            "tether state is not resumable; revoke the existing pairing before enrolling again"
-        ));
+    let mut enrollment = match record {
+        Record::Enrollment(enrollment) => enrollment,
+        Record::ListenerState(saved) => {
+            staging::reconcile_published(&state_dir, &saved)?;
+            return Ok(saved);
+        }
+        Record::Invitation(_) => {
+            return Err(miette!(
+                "no gateway claimed the saved tether invitation; start a fresh enrollment without --resume"
+            ));
+        }
+        Record::Revocation(revoked) if revoked.status == RevocationStatus::Pending => {
+            return Err(miette!(
+                "the tether pairing was withdrawn; run openshell tether listen with the same state directory until the gateway confirms it"
+            ));
+        }
+        Record::Revocation(_) => {
+            return Err(miette!(
+                "the tether pairing was withdrawn; start a fresh enrollment without --resume"
+            ));
+        }
+        Record::Grant(_) => {
+            return Err(miette!(
+                "this directory holds the state of a gateway; tether invite needs a laptop pairing directory"
+            ));
+        }
     };
     if utc_now_ms().unwrap_or(0) >= enrollment.recovery_expires_at_ms() {
         return Err(recovery_ended(&enrollment));
@@ -634,6 +665,12 @@ fn verify_grant(grant: &GrantPayload, user_key: &KeyPair) -> Result<()> {
         .into_diagnostic()?;
     if issuer_der.is_empty() || leaf_der.is_empty() || server_ca.is_empty() {
         return Err(miette!("tether grant contains empty certificate material"));
+    }
+    // Certificates store whole seconds.
+    if certificate_expiry_ms(&leaf_der) != Some(grant.expires_at_ms.div_euclid(1000) * 1000) {
+        return Err(miette!(
+            "tether grant expiry does not match its client certificate"
+        ));
     }
     verify_dedicated_client_certificate(&leaf_der, &issuer_der, user_key, &grant.subject)
         .into_diagnostic()
@@ -1104,19 +1141,17 @@ mod tests {
                 let certificate_request = read_frame(&mut resume_channel, deadline).await.unwrap();
                 let signing_request = certificate_request.data.clone().unwrap();
                 let verified_key = openshell_crypto::pki::verify_request(&signing_request).unwrap();
-                let chain = openshell_crypto::pki::issue_client(
-                    &verified_key,
-                    "alice",
-                    utc_now_ms().unwrap() + 86_400_000,
-                )
-                .unwrap();
+                let expires_at_ms = utc_now_ms().unwrap() + 86_400_000;
+                let chain =
+                    openshell_crypto::pki::issue_client(&verified_key, "alice", expires_at_ms)
+                        .unwrap();
                 let commit_receipt = openshell_crypto::sha256(&chain.leaf_der).unwrap();
                 let grant_payload = GrantPayload {
                     public_client_issuer: BASE64.encode(&chain.issuer_der),
                     issued_leaf: BASE64.encode(&chain.leaf_der),
                     server_ca: BASE64.encode(&laptop_ca),
                     subject: "alice".into(),
-                    expires_at_ms: utc_now_ms().unwrap() + 86_400_000,
+                    expires_at_ms,
                 };
                 let grant = frame(
                     Operation::Grant,
@@ -1591,6 +1626,94 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&key).unwrap(), "someone else's key");
             assert!(!export.exists());
             assert!(saved_record(state.path()).is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_invitation_needs_a_usable_control_socket() {
+        with_profiles(async {
+            // The listener could never bind its owner socket in a directory
+            // whose path is this long, so nothing is worth enrolling there.
+            let parent = owner_tempdir();
+            let state = parent.path().join("t".repeat(110));
+            let export = parent.path().join("invitation.json");
+            let task = start_fresh(&state, export.clone()).await;
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("an invitation was issued for an unusable directory")
+                .unwrap();
+            let Err(error) = result else {
+                panic!("enrollment finished without a gateway");
+            };
+            assert!(error.to_string().contains("too long"), "{error}");
+            assert!(!export.exists());
+            assert!(saved_record(&state).is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_grant_expiry_must_match_its_certificate() {
+        let enrollment =
+            IssuedEnrollment::save("tether-expiry-demo", Phase::Issued, i64::MAX).await;
+        let key = KeyPair::from_pem(&enrollment.key_pem).unwrap();
+        let mut grant = decode_grant(&enrollment.grant()).unwrap();
+        verify_grant(&grant, &key).unwrap();
+        // The laptop waits for this time before it gives up a withdrawal.
+        for expires_at_ms in [1, grant.expires_at_ms + 1_000, i64::MAX] {
+            grant.expires_at_ms = expires_at_ms;
+            assert!(verify_grant(&grant, &key).is_err(), "{expires_at_ms}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tether_resume_names_the_next_step() {
+        with_profiles(async {
+            let state = owner_tempdir();
+            let resume = || async {
+                let mut store = Store::open(state.path()).unwrap();
+                let state_dir = state.path().to_path_buf();
+                enroll_laptop(&mut store, InviteMode::Resume { state_dir })
+                    .await
+                    .err()
+                    .expect("an enrollment without a claim was resumed")
+                    .to_string()
+            };
+
+            // Revoke does not accept an invitation that nobody claimed.
+            let exports = owner_tempdir();
+            invite(
+                &mut Store::open(state.path()).unwrap(),
+                &exports.path().join("invitation.json"),
+                [1; 32],
+            )
+            .unwrap();
+            let error = resume().await;
+            assert!(error.contains("without --resume"), "{error}");
+            assert!(!error.contains("revoke"), "{error}");
+
+            let enrollment =
+                IssuedEnrollment::save("tether-revoked-demo", Phase::Committed, 1).await;
+            for (confirmed, step) in [(false, "tether listen"), (true, "without --resume")] {
+                let mut store = Store::open(enrollment.state.path()).unwrap();
+                let generation = store.generation().unwrap().unwrap();
+                let revoked = openshell_tether::revocation::withdraw(
+                    &mut store,
+                    enrollment.record.pairing_id,
+                    generation,
+                )
+                .unwrap();
+                if confirmed {
+                    let receipt = revoked.frame(Operation::RevokeAcknowledged);
+                    openshell_tether::revocation::confirm(&mut store, &receipt).unwrap();
+                }
+                drop(store);
+                let Err(error) = enrollment.resume().await.unwrap() else {
+                    panic!("a withdrawn enrollment was resumed");
+                };
+                assert!(error.to_string().contains(step), "{error}");
+            }
         })
         .await;
     }

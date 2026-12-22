@@ -297,11 +297,10 @@ async fn approve(input: ApproveArgs) -> Result<()> {
 /// Whether the laptop state in `directory` is an enrollment whose commitment
 /// the gateway may have saved without the laptop knowing.
 fn commitment_unknown(directory: &Path) -> bool {
-    Store::open(directory)
+    Store::open_existing(directory)
         .and_then(|store| store.read())
         .is_ok_and(|record| {
-            matches!(record, Some(Record::Enrollment(enrollment))
-                if enrollment.possibly_committed() && !enrollment.committed())
+            matches!(record, Some(Record::Enrollment(enrollment)) if enrollment.commitment_unknown())
         })
 }
 
@@ -449,6 +448,14 @@ mod tests {
         (&writer).write_all(input.as_bytes()).unwrap();
         drop(writer);
         confirmation_from(reader.as_fd())
+    }
+
+    #[tokio::test]
+    async fn tether_revoke_creates_no_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("mistyped");
+        assert!(revoke(&missing).await.is_err());
+        assert!(!missing.exists());
     }
 
     #[test]

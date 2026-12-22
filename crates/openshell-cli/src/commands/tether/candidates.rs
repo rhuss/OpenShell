@@ -198,7 +198,7 @@ where
             }
             AcceptFailure::Backoff => {
                 if accept_warning_due(Instant::now()) {
-                    tracing::warn!(%error, "tether listener cannot accept connections; retrying");
+                    eprintln!("Tether listener cannot accept connections: {error}. Retrying.");
                 }
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
             }

@@ -9,6 +9,7 @@ mod helpers;
 use anyhow::{Context as _, Result, ensure};
 use fixture::{Fixture, GATEWAY};
 use openshell_core::net::connect_tcp_nodelay_best_effort;
+use openshell_tether::wire::Phase;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -65,8 +66,21 @@ async fn tether_unpublished_enrollment_withdrawal() -> Result<()> {
     fixture.stop_listener().await?;
     fixture.stop_gateway().await?;
     fixture.stage_committed_gateway()?;
-    let laptop = fixture.stage_committed_laptop()?;
 
+    // A laptop that never saw the commitment owes no delivery, but its owner
+    // learns that the gateway may hold one.
+    let key = |fixture: &Fixture, laptop| fixture.path().join(laptop).join("user-key.pem");
+    let published = fixture.saved_listener()?;
+    let laptop = fixture.stage_laptop_enrollment(published.clone(), "lap-issued", Phase::Issued)?;
+    assert!(key(&fixture, laptop).exists());
+    let reply = revoke(&fixture, laptop).await?;
+    let message = String::from_utf8_lossy(&reply.stderr);
+    assert!(reply.status.success(), "{message}");
+    assert!(message.contains("may already have committed"), "{message}");
+    assert!(!key(&fixture, laptop).exists());
+
+    let laptop = fixture.stage_laptop_enrollment(published, "lap-committed", Phase::Committed)?;
+    assert!(key(&fixture, laptop).exists());
     let reply = revoke(&fixture, laptop).await?;
     assert!(!reply.status.success());
     let message = String::from_utf8_lossy(&reply.stderr);
@@ -74,6 +88,7 @@ async fn tether_unpublished_enrollment_withdrawal() -> Result<()> {
         message.contains("Withdrawal pending gateway confirmation"),
         "{message}"
     );
+    assert!(!key(&fixture, laptop).exists());
 
     fixture.start_listener().await?;
     fixture.start_gateway().await?;
@@ -147,6 +162,9 @@ async fn tether_lost_final_withdrawal_reply() -> Result<()> {
     fixture.start_listener().await?;
     fixture.start_gateway().await?;
     fixture.wait_listener_exit().await?;
+    // The service log says why the listener stopped.
+    let log = fixture.listener_log();
+    assert!(log.contains("Tether pairing revoked."), "{log}");
     assert!(fixture.saved_laptop_withdrawal()?.control.is_none());
     fixture.wait_gateway_withdrawal_delivery().await?;
     Ok(())
