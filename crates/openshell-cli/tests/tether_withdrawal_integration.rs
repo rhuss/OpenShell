@@ -126,6 +126,33 @@ async fn tether_laptop_withdrawal_closes_live_endpoint() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tether_lost_final_withdrawal_reply() -> Result<()> {
+    let mut fixture = Fixture::paired().await?;
+    fixture.stop_gateway().await?;
+    let reply = revoke(&fixture, "lap").await?;
+    assert!(!reply.status.success());
+
+    // Both sides saved the confirmation, but the laptop still waits for the
+    // gateway's final reply and must not lose the way to receive it.
+    fixture.interrupt_gateway_withdrawal(true).await?;
+    fixture.stop_listener().await?;
+    let waiting = fixture.saved_laptop_withdrawal()?;
+    assert_eq!(
+        waiting.status,
+        openshell_tether::wire::RevocationStatus::Confirmed
+    );
+    assert!(waiting.control.is_some());
+
+    // The next contact finishes the exchange and the listener stops.
+    fixture.start_listener().await?;
+    fixture.start_gateway().await?;
+    fixture.wait_listener_exit().await?;
+    assert!(fixture.saved_laptop_withdrawal()?.control.is_none());
+    fixture.wait_gateway_withdrawal_delivery().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn tether_withdrawal_without_profile() -> Result<()> {
     let mut fixture = Fixture::paired().await?;
     let old_pair = fixture.saved_laptop_pair().await?;
@@ -148,7 +175,7 @@ async fn tether_withdrawal_without_profile() -> Result<()> {
 
     fixture.stop_listener().await?;
     fixture.start_listener().await?;
-    fixture.lose_gateway_withdrawal_confirmation().await?;
+    fixture.interrupt_gateway_withdrawal(false).await?;
     let retry = revoke(&fixture, "lap").await?;
     assert!(!retry.status.success());
     assert!(String::from_utf8_lossy(&retry.stderr).contains("pending gateway confirmation"));

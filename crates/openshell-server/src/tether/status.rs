@@ -9,6 +9,7 @@ use openshell_tether::control::inspect_response;
 use openshell_tether::diagnostics::{FailureLog, utc_now_ms};
 use openshell_tether::session::SessionObservation;
 use openshell_tether::state::{GrantRecord, Record, RevocationRecord};
+use openshell_tether::wire::RevocationStatus;
 use openshell_tether::{FailureKind, Frame, PairId, Phase, RouteSnapshot, Side};
 use tokio::time::Instant;
 
@@ -177,7 +178,7 @@ impl GatewayDiagnostics {
         match record {
             Some(Record::Grant(grant)) => self.grant_status(&mut frame, grant),
             Some(Record::Revocation(revoked))
-                if revoked.side == Side::Gateway && revoked.control.is_some() =>
+                if revoked.side == Side::Gateway && revoked.status == RevocationStatus::Pending =>
             {
                 self.delivery_status(&mut frame, revoked);
             }

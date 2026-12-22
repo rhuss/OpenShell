@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -98,6 +98,7 @@ pub struct Session {
     setup_permits: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
     closed: watch::Receiver<()>,
+    probes: mpsc::Sender<oneshot::Sender<()>>,
     driver: Option<JoinHandle<()>>,
     selected_address: Option<String>,
 }
@@ -138,6 +139,7 @@ impl Session {
         let clients_enabled = Arc::new(AtomicBool::new(false));
         let control_seen = Arc::new(AtomicBool::new(false));
         let pair_id = Mutex::new(None);
+        let (probes, probe_requests) = mpsc::channel(1);
         let common = Self {
             role,
             client: None,
@@ -150,6 +152,7 @@ impl Session {
             setup_permits: Arc::new(Semaphore::new(MAX_SETUP_ATTEMPTS)),
             shutdown,
             closed,
+            probes,
             driver: None,
             selected_address: None,
         };
@@ -166,7 +169,7 @@ impl Session {
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => {}
-                        () = probe_peer(pings) => {}
+                        () = probe_peer(pings, probe_requests) => {}
                         _ = connection => {}
                     }
                 });
@@ -207,7 +210,7 @@ impl Session {
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => {}
-                        () = probe_peer(pings) => {}
+                        () = probe_peer(pings, probe_requests) => {}
                         () = serve => {}
                     }
                 });
@@ -291,6 +294,19 @@ impl Session {
         async move {
             let _ = closed.changed().await;
         }
+    }
+
+    /// Wait until the peer has received everything written before this call.
+    ///
+    /// The peer's HTTP/2 driver answers a probe that follows those writes. An
+    /// error means that the session ended first and their fate is unknown.
+    pub async fn delivered(&self) -> Result<()> {
+        let (reply, answered) = oneshot::channel();
+        self.probes
+            .send(reply)
+            .await
+            .map_err(|_| SessionError::Protocol)?;
+        answered.await.map_err(|_| SessionError::Protocol)
     }
 
     /// Stop admitting streams while already accepted clients drain.
@@ -415,10 +431,21 @@ impl Sessions {
     }
 }
 
-async fn probe_peer(mut pings: PingPong) {
+/// Probe an idle peer at intervals, and at once for each request, which is
+/// answered when the peer replies. Returns when the peer stops replying.
+async fn probe_peer(mut pings: PingPong, mut requests: mpsc::Receiver<oneshot::Sender<()>>) {
     loop {
-        let next = Instant::now() + PROBE_INTERVAL;
-        sleep_until(next).await;
+        let mut next = Instant::now() + PROBE_INTERVAL;
+        let request = tokio::select! {
+            () = sleep_until(next) => None,
+            Some(request) = requests.recv() => Some(request),
+        };
+        if request.is_some() {
+            next = Instant::now();
+            // h2 sends a ping ahead of queued stream data. Let the connection,
+            // which the driver polls after this future, write that data first.
+            tokio::task::yield_now().await;
+        }
         // h2 admits one outstanding ping. Keep waiting on that probe across
         // three response intervals and check the absolute deadline on wake.
         let deadline = next + PROBE_INTERVAL * MISSED_PROBE_LIMIT;
@@ -429,6 +456,9 @@ async fn probe_peer(mut pings: PingPong) {
             )
         {
             return;
+        }
+        if let Some(request) = request {
+            let _ = request.send(());
         }
     }
 }
@@ -752,7 +782,7 @@ mod tests {
         old.set_selected_address("old:443".into());
         old.enable_clients(PairId([9; 16]), [7; 32]).unwrap();
 
-        let (silence, silence_requested) = tokio::sync::oneshot::channel();
+        let (silence, silence_requested) = oneshot::channel();
         let driver = tokio::spawn(async move {
             tokio::pin!(connection);
             tokio::select! {
@@ -963,6 +993,32 @@ mod tests {
 
         laptop.close();
         gateway.close();
+    }
+
+    #[tokio::test]
+    async fn tether_delivery_needs_a_live_peer() {
+        let (laptop_channel, gateway_channel) = connected_channels().await;
+        let laptop = Session::open(laptop_channel, Side::Laptop, [7; 32])
+            .await
+            .unwrap();
+        let mut gateway = Session::open(gateway_channel, Side::Gateway, [7; 32])
+            .await
+            .unwrap();
+        let request = frame(Operation::Control, PairId([9; 16]), [7; 32]);
+        for _ in 0..2 {
+            let (reply, ()) = tokio::join!(laptop.control(request.clone()), async {
+                let mut stream = gateway.next().await.unwrap();
+                let request = read_frame(&mut stream).await.unwrap().unwrap();
+                crate::wire::write_frame(&mut stream, &request)
+                    .await
+                    .unwrap();
+                stream.shutdown().await.unwrap();
+                gateway.delivered().await.unwrap();
+            });
+            assert_eq!(reply.unwrap().operation, Operation::Control);
+        }
+        laptop.shutdown().await;
+        assert!(gateway.delivered().await.is_err());
     }
 
     #[tokio::test]
