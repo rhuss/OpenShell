@@ -396,6 +396,14 @@ impl Fixture {
         Ok(())
     }
 
+    /// Wait until the listener stops on its own.
+    pub async fn wait_listener_exit(&mut self) -> Result<()> {
+        let mut listener = self.listener.take().context("no running listener")?;
+        let status = tokio::time::timeout(TEST_WAIT, listener.wait()).await??;
+        ensure!(status.success(), "listener failed: {}", self.listener_log());
+        Ok(())
+    }
+
     pub async fn start_listener(&mut self) -> Result<()> {
         let log = std::fs::File::create(self.path().join("listener.log"))?;
         self.listener = Some(
@@ -458,8 +466,13 @@ impl Fixture {
         reply.pair_id.context("missing saved laptop pairing")
     }
 
-    pub async fn lose_gateway_withdrawal_confirmation(&self) -> Result<()> {
-        use openshell_tether::revocation::withdraw_with_receipt;
+    /// Answer the laptop's withdrawal as a gateway that stops early.
+    ///
+    /// The gateway always saves the withdrawal. With `after_proof` it also
+    /// confirms it to the laptop and saves the laptop's proof of delivery, but
+    /// stops before its final reply. Otherwise it stops before confirming.
+    pub async fn interrupt_gateway_withdrawal(&self, after_proof: bool) -> Result<()> {
+        use openshell_tether::revocation::{record_confirmation, withdraw_with_receipt};
         use openshell_tether::session::Session;
         use openshell_tether::transport::{
             ChannelPurpose, PeerTrust, TransportIdentity, candidate_deadline, dial,
@@ -491,23 +504,29 @@ impl Fixture {
         .await?;
         let mut gateway = Session::open(channel, Side::Gateway, grant.commit_receipt).await?;
         let mut control = tokio::time::timeout_at(deadline, gateway.next()).await??;
-        let mut bytes = vec![0; 4];
-        control.read_exact(&mut bytes).await?;
-        let length = u32::from_be_bytes(bytes[..4].try_into()?) as usize;
-        ensure!(length <= openshell_tether::wire::MAX_RECORD_BYTES);
-        bytes.resize(4 + length, 0);
-        control.read_exact(&mut bytes[4..]).await?;
-        let withdrawal = openshell_tether::decode(&bytes)?;
+        let withdrawal = openshell_tether::wire::read_frame(&mut control)
+            .await?
+            .context("missing laptop withdrawal")?;
         assert_eq!(withdrawal.operation, Operation::Revoke);
         assert_eq!(withdrawal.pair_id, Some(grant.pairing_id));
-        withdraw_with_receipt(
+        let revoked = withdraw_with_receipt(
             &mut store,
             grant.pairing_id,
             grant.generation,
             withdrawal.receipt,
         )?;
-        // Drop the transport after durable gateway invalidation, before
-        // returning any confirmation to the laptop.
+        if after_proof {
+            let reply = revoked.frame(Operation::RevokeAcknowledged);
+            openshell_tether::wire::write_frame(&mut control, &reply).await?;
+            control.shutdown().await?;
+            let mut control = tokio::time::timeout_at(deadline, gateway.next()).await??;
+            let proof = openshell_tether::wire::read_frame(&mut control)
+                .await?
+                .context("missing laptop delivery proof")?;
+            record_confirmation(&mut store, &proof)?;
+        }
+        // Drop the transport after durable gateway invalidation, before the
+        // laptop receives the next reply.
         gateway.shutdown().await;
         Ok(())
     }
@@ -532,10 +551,11 @@ impl Fixture {
                     },
                 )
                 .await?;
-                if reply
-                    .status
-                    .is_some_and(|status| status.revocation == RevocationStatus::Confirmed)
-                {
+                // The expiry stays while the gateway still dials the laptop to
+                // finish the exchange.
+                if reply.status.is_some_and(|status| {
+                    status.revocation == RevocationStatus::Confirmed && status.expires_at.is_none()
+                }) {
                     break Ok::<_, anyhow::Error>(());
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

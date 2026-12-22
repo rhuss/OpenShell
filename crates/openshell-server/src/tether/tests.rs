@@ -923,6 +923,108 @@ async fn tether_failed_peer_withdrawal_is_delivered() {
     worker.stop().await;
 }
 
+/// Relay the gateway's connections to `laptop`. While the returned switch is
+/// on, what the gateway sends is lost on the way.
+async fn lossy_route(laptop: &TcpListener) -> (String, watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let target = laptop.local_addr().unwrap();
+    let (lost, losing) = watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((gateway, _)) = listener.accept().await {
+            let Ok(laptop) = openshell_core::net::connect_tcp_nodelay_best_effort(target).await
+            else {
+                continue;
+            };
+            let losing = losing.clone();
+            tokio::spawn(async move {
+                let (mut from_gateway, mut to_gateway) = gateway.into_split();
+                let (mut from_laptop, mut to_laptop) = laptop.into_split();
+                let outbound = async {
+                    let mut buffer = [0; 4096];
+                    while let Ok(length @ 1..) = from_gateway.read(&mut buffer).await {
+                        if !*losing.borrow()
+                            && to_laptop.write_all(&buffer[..length]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = outbound => {}
+                    _ = tokio::io::copy(&mut from_laptop, &mut to_gateway) => {}
+                }
+            });
+        }
+    });
+    (address, lost)
+}
+
+#[tokio::test]
+async fn tether_lost_final_withdrawal_reply_is_repeated() {
+    let mut laptop = Laptop::new().await;
+    let (address, lost) = lossy_route(&laptop.listener).await;
+    laptop.grant.addresses = vec![address];
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let mut worker = Worker::start(directory.path()).await;
+    let revoke = laptop_revoke(&laptop.grant);
+
+    // The laptop proves delivery, but the gateway's final reply is lost.
+    let peer = laptop.session().await;
+    let notice = bounded(peer.control(revoke.clone())).await.unwrap();
+    assert_eq!(notice.operation, Operation::RevokeAcknowledged);
+    lost.send_replace(true);
+    let proof = Frame {
+        operation: Operation::RevokeAcknowledged,
+        ..notice
+    };
+    tokio::select! {
+        reply = peer.control(proof.clone()) => panic!("the final reply arrived: {reply:?}"),
+        _ = wait_for_state(directory.path(), Phase::Revoked) => {}
+    }
+    peer.shutdown().await;
+    lost.send_replace(false);
+
+    // The laptop still waits for the reply, also after the gateway restarts.
+    // Its next contact finishes the same withdrawal and nothing else.
+    for restart in [false, true] {
+        if restart {
+            worker.stop().await;
+            worker = Worker::start(directory.path()).await;
+        }
+        let peer = laptop.session().await;
+        let notice = bounded(peer.control(revoke.clone())).await.unwrap();
+        assert_eq!(notice.operation, Operation::RevokeAcknowledged);
+        assert_eq!(notice.receipt, revoke.receipt);
+        reject_early_client(&peer, &laptop.grant).await;
+        assert_eq!(
+            status(directory.path()).await.status.unwrap().state,
+            Phase::Revoked
+        );
+        if restart {
+            let reply = bounded(peer.control(proof.clone())).await.unwrap();
+            assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+            assert_eq!(reply.receipt, revoke.receipt);
+            // The gateway ends the session once it knows the reply arrived.
+            bounded(peer.closed()).await;
+        }
+        peer.shutdown().await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), laptop.listener.accept())
+            .await
+            .is_err(),
+        "the gateway kept dialing after the final reply arrived"
+    );
+    worker.stop().await;
+    let Some(Record::Revocation(saved)) = Store::open(directory.path()).unwrap().read().unwrap()
+    else {
+        panic!("withdrawal record missing");
+    };
+    assert!(saved.control.is_none());
+}
+
 #[tokio::test]
 async fn tether_withdrawal_delivery_stops_at_expiry() {
     let laptop = Laptop::new().await;

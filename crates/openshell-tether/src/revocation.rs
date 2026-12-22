@@ -233,9 +233,11 @@ pub fn confirm(store: &mut Store, receipt: &Frame) -> Result<RevocationRecord> {
     apply_confirmation(store, receipt, false)
 }
 
-/// Persist gateway confirmation before sending it a delivery receipt. Retain
-/// the laptop's control identity until that delivery exchange finishes.
-pub fn record_gateway_confirmation(store: &mut Store, receipt: &Frame) -> Result<RevocationRecord> {
+/// Persist the peer's confirmation before answering it.
+///
+/// The control identity stays until the delivery exchange finishes, so that a
+/// lost answer can be repeated after a restart. [`confirm`] then removes it.
+pub fn record_confirmation(store: &mut Store, receipt: &Frame) -> Result<RevocationRecord> {
     apply_confirmation(store, receipt, true)
 }
 
@@ -255,9 +257,6 @@ fn apply_confirmation(
         || receipt.receipt != Some(revoked.receipt)
     {
         return Err(RevocationError::Receipt);
-    }
-    if retain_control && revoked.side != Side::Laptop {
-        return Err(RevocationError::Pairing);
     }
     if revoked.status == RevocationStatus::Pending || (!retain_control && revoked.control.is_some())
     {
@@ -647,7 +646,7 @@ mod tests {
             Some(credential_expires_at_ms)
         );
         let proof = decision.frame(Operation::RevokeAcknowledged);
-        let confirmed = record_gateway_confirmation(&mut store, &proof).unwrap();
+        let confirmed = record_confirmation(&mut store, &proof).unwrap();
         assert_eq!(confirmed.status, RevocationStatus::Confirmed);
         assert!(confirmed.control.is_some());
         drop(store);
