@@ -795,7 +795,28 @@ impl TetherGateway {
             tokio::sync::oneshot::channel().0,
         );
         let compute = new_test_runtime(store.clone()).await;
-        let state = Arc::new(ServerState::new(
+        // The default key lives in the user's state directory, which parallel
+        // tests and a real gateway share. Keep this one with the test's state.
+        let key_path = config
+            .tether_state_dir
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing test tether state directory"))?
+            .with_file_name("gateway-credentials")
+            .join("key-encryption-key.bin");
+        let mut options = crate::config_file::ConfigFile::default();
+        options.openshell.gateway.credential_storage = Some(toml::Table::from_iter([(
+            "key_encryption_key_path".to_string(),
+            toml::Value::String(key_path.display().to_string()),
+        )]));
+        let credentials = Box::pin(
+            crate::credentials::CredentialRuntime::from_config_file_with_store(
+                &config,
+                Some(&options),
+                store.clone(),
+            ),
+        )
+        .await?;
+        let state = Arc::new(ServerState::new_with_credentials(
             config,
             store,
             compute,
@@ -804,7 +825,8 @@ impl TetherGateway {
             TracingLogBus::new(),
             sessions.clone(),
             None,
-        ));
+            credentials,
+        )?);
         state.tls_acceptor.store(Some(Arc::new(acceptor)));
         let (shutdown, rx) = tokio::sync::watch::channel(false);
         let worker = crate::tether::spawn_gateway(&state, rx)?
