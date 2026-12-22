@@ -734,11 +734,12 @@ impl GatewayWorker {
 
     /// Deliver a saved gateway withdrawal to the laptop with backoff until
     /// the exchange finishes, the record changes, or the withdrawn credential
-    /// expires. A laptop that confirmed but never received the final reply
-    /// still waits for it, so the gateway keeps dialing without reporting that
-    /// as a failure.
-    /// After expiry the laptop can no longer use the credential, so the
-    /// delivery obligation is dropped.
+    /// expires. After expiry the laptop can no longer use the credential, so
+    /// the delivery obligation is dropped.
+    ///
+    /// A laptop that confirmed but never received the final reply still waits
+    /// for it, so the gateway keeps dialing without reporting that as a
+    /// failure.
     async fn deliver_withdrawal(
         &self,
         revoked: &RevocationRecord,
