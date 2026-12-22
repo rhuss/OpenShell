@@ -21,8 +21,11 @@ use openshell_tether::state::{ListenerStateRecord, Record};
 use openshell_tether::store::Store;
 
 const STAGING_KEY: &str = "user-key.pem";
-/// A key that is still being written. Only tethering uses this name.
+/// A key that is still being written. Only tethering uses this name and the
+/// next.
 const PARTIAL_KEY: &str = ".user-key.pem.tmp";
+/// The key of an enrollment that a new invitation is about to replace.
+const RETIRED_KEY: &str = ".user-key.pem.old";
 
 /// Path of the staged key inside the laptop state directory.
 pub(super) fn key_path(state_dir: &Path) -> PathBuf {
@@ -83,22 +86,52 @@ impl Drop for StagedKey {
     }
 }
 
-/// Remove the key of the replaceable enrollment saved in `store`.
+/// Set aside the key of the replaceable enrollment saved in `store`.
 ///
-/// Fails without touching a key that the saved record does not account for.
-pub(super) fn clear(store: &Store) -> Result<()> {
+/// The enrollment keeps its key, which [`restore`] puts back, until a new
+/// invitation replaces the record. Fails without touching a key that the saved
+/// record does not account for.
+pub(super) fn retire(store: &Store) -> Result<()> {
     let path = key_path(store.directory());
-    let record = store.read().into_diagnostic()?;
-    if exists(&path) && !accounts_for(record.as_ref(), &path) {
+    let accounted = accounts_for(store.read().into_diagnostic()?.as_ref(), &path);
+    remove_file(&path.with_file_name(PARTIAL_KEY))?;
+    if !exists(&path) {
+        // Only an enrollment can still need a key that was set aside before.
+        return if accounted {
+            Ok(())
+        } else {
+            remove_file(&path.with_file_name(RETIRED_KEY))
+        };
+    }
+    if !accounted {
         return Err(miette!(
-            "{} does not belong to a saved tether enrollment; move it to another directory or choose another --state-dir",
+            "{} does not belong to the saved tether enrollment. It may be the key of a pairing withdrawn earlier, which is no longer needed. Remove it, move it to another directory, or choose another --state-dir",
             path.display()
         ));
     }
-    remove(&path)
+    std::fs::rename(&path, path.with_file_name(RETIRED_KEY))
+        .into_diagnostic()
+        .wrap_err("failed to set aside the staged tether user key")
 }
 
-/// Remove the key of an unfinished enrollment before its owner revokes it.
+/// Put a retired key back at `path` if its enrollment was not replaced.
+pub(super) fn restore(path: &Path) -> Result<()> {
+    let retired = path.with_file_name(RETIRED_KEY);
+    if exists(path) || !exists(&retired) {
+        return Ok(());
+    }
+    std::fs::rename(&retired, path)
+        .into_diagnostic()
+        .wrap_err("failed to restore the staged tether user key")
+}
+
+/// Remove the retired key once its enrollment is replaced.
+pub(super) fn discard_retired(state_dir: &Path) -> Result<()> {
+    remove_file(&state_dir.join(RETIRED_KEY))
+}
+
+/// Remove the key of a pairing before its owner revokes it, because the
+/// withdrawal does not account for it.
 ///
 /// A directory in use by another process is left alone, because that process
 /// answers for its key.
@@ -108,7 +141,11 @@ pub(super) fn discard_revoked(state_dir: &Path) -> Result<()> {
     };
     let path = key_path(state_dir);
     match store.read().into_diagnostic()? {
-        Some(record @ Record::Enrollment(_)) if accounts_for(Some(&record), &path) => remove(&path),
+        Some(record @ (Record::Enrollment(_) | Record::ListenerState(_)))
+            if !exists(&path) || accounts_for(Some(&record), &path) =>
+        {
+            remove(&path)
+        }
         _ => Ok(()),
     }
 }
@@ -117,7 +154,10 @@ pub(super) fn discard_revoked(state_dir: &Path) -> Result<()> {
 /// state never carries the user's credential.
 pub(super) fn reconcile_published(state_dir: &Path, saved: &ListenerStateRecord) -> Result<()> {
     let path = key_path(state_dir);
-    if !exists(&path) && !exists(&state_dir.join(PARTIAL_KEY)) {
+    if ![STAGING_KEY, PARTIAL_KEY, RETIRED_KEY]
+        .iter()
+        .any(|name| exists(&state_dir.join(name)))
+    {
         return Ok(());
     }
     if exists(&path) && !matches_leaf(&path, &saved.published_leaf) {
@@ -132,21 +172,25 @@ pub(super) fn reconcile_published(state_dir: &Path, saved: &ListenerStateRecord)
 
 /// Remove the staged key at `path` and make its removal durable.
 pub(super) fn remove(path: &Path) -> Result<()> {
-    for path in [&path.with_file_name(PARTIAL_KEY), path] {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                return Err(error).into_diagnostic().wrap_err_with(|| {
-                    format!(
-                        "failed to remove the staged tether user key {}; remove it and run the command again",
-                        path.display()
-                    )
-                });
-            }
-            _ => {}
-        }
-    }
+    remove_file(&path.with_file_name(PARTIAL_KEY))?;
+    remove_file(&path.with_file_name(RETIRED_KEY))?;
+    remove_file(path)?;
     match path.parent() {
         Some(directory) if directory.exists() => sync_directory(directory),
+        _ => Ok(()),
+    }
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(error).into_diagnostic().wrap_err_with(|| {
+                format!(
+                    "failed to remove the staged tether user key {}; remove it and run the command again",
+                    path.display()
+                )
+            })
+        }
         _ => Ok(()),
     }
 }

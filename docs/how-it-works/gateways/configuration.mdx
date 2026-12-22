@@ -82,7 +82,9 @@ the approved user remain valid.
 
 Before the gateway commits an enrollment, revoking it discards it on the
 laptop, and a new `openshell tether invite` replaces it once its invitation
-has expired. After the gateway commits, finish the enrollment by running
+has expired. If the laptop cannot tell whether the gateway committed, the
+command says so, and the gateway owner must run `openshell tether revoke` too.
+After the gateway commits, finish the enrollment by running
 `openshell tether invite --resume --state-dir DIR` while the gateway owner runs
 `openshell tether approve` again with the same invitation, even if that has
 expired. If the approval reports an expired invitation, the gateway never

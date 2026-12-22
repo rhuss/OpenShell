@@ -103,6 +103,16 @@ pub fn stage_reserved_client_profile(
     })
 }
 
+/// Finish making a published profile durable.
+///
+/// A publication that was cut short may have renamed the profile into place
+/// without syncing the directory that lists it.
+pub fn sync_client_profile(name: &str) -> Result<()> {
+    user_gateway_dir(name)?
+        .parent()
+        .map_or(Ok(()), sync_directory)
+}
+
 /// Load the dedicated mTLS material for a published user profile.
 pub fn load_client_material(name: &str) -> Result<ClientMaterial> {
     let directory = user_gateway_dir(name)?;
