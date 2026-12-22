@@ -538,9 +538,18 @@ struct ApprovalGateway {
 
 impl ApprovalGateway {
     async fn start() -> Self {
+        Self::start_with(|_| None).await
+    }
+
+    /// Start with the grant that `saved` derives from the user approval.
+    async fn start_with(saved: impl FnOnce(identity::Approval) -> Option<GrantRecord>) -> Self {
         let directory = owner_tempdir();
         let (pki, mut config, user_cert, server_ca, _) = identity::tests::fixture();
         config.tether_state_dir = Some(directory.path().to_path_buf());
+        let approval = identity::approval(&config, &user_cert, &server_ca).unwrap();
+        if let Some(grant) = saved(approval) {
+            commit_grant(directory.path(), &grant);
+        }
         let tls = config.tls.as_ref().unwrap();
         let acceptor = crate::TlsAcceptor::from_files(
             &tls.cert_path,
@@ -807,6 +816,58 @@ async fn tether_approval_dispatch() {
     );
     drop(clients);
     gateway.worker.stop().await;
+}
+
+#[tokio::test]
+async fn tether_resumed_approval_replaces_routes() {
+    let laptop_dir = owner_tempdir();
+    let mut laptop_store = Store::open(laptop_dir.path()).unwrap();
+    let invitation_path = laptop_dir.path().join("invitation.json");
+    let invitation = invite(&mut laptop_store, &invitation_path, [3; 32]).unwrap();
+    let mut laptop = Laptop::new().await;
+    laptop.identity = invitation.transport;
+    // The laptop is no longer reachable where it enrolled.
+    let obsolete = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    laptop.grant = GrantRecord {
+        enrollment_id: invitation.record.invitation_id,
+        phase: Phase::Published,
+        addresses: vec![obsolete.local_addr().unwrap().to_string()],
+        laptop_transport_ca: laptop.identity.ca_der().to_vec(),
+        laptop_transport_leaf_digest: laptop.identity.leaf_digest(),
+        ..laptop.grant.clone()
+    };
+    let gateway = ApprovalGateway::start_with(|approval| {
+        laptop.grant.subject = approval.identity.subject;
+        laptop.grant.evidence_path = approval.evidence_path.display().to_string();
+        laptop.grant.evidence_key_digest = Some(approval.evidence_key_digest);
+        Some(laptop.grant.clone())
+    })
+    .await;
+
+    let addresses = vec![laptop.listener.local_addr().unwrap().to_string()];
+    let mut approval = gateway.approval(&invitation_path, addresses.clone());
+    approval.receipt = gateway.preview_receipt(&approval).await;
+    let approved = bounded(request(gateway.path(), approval)).await.unwrap();
+    assert_eq!(
+        approved.operation,
+        Operation::StatusResponse,
+        "{:?}",
+        approved.message
+    );
+    assert_eq!(approved.status.unwrap().state, Phase::Published);
+
+    // The worker leaves the obsolete address and reaches the laptop.
+    let peer = laptop.session().await;
+    let reply = bounded(peer.control(laptop.published())).await.unwrap();
+    assert_eq!(reply.operation, Operation::PublicationAcknowledged);
+    assert_eq!(reply.generation, approved.generation);
+    peer.shutdown().await;
+    let directory = gateway.directory;
+    gateway.worker.stop().await;
+    assert!(matches!(
+        Store::open(directory.path()).unwrap().read().unwrap(),
+        Some(Record::Grant(saved)) if saved.addresses == addresses
+    ));
 }
 
 fn laptop_revoke(grant: &GrantRecord) -> Frame {
