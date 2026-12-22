@@ -59,6 +59,11 @@ impl Retry {
         }
     }
 
+    /// Forget earlier attempts and start a new schedule over the same routes.
+    pub fn restart(&mut self) {
+        *self = Self::new(self.routes.clone());
+    }
+
     /// Record the previous outcome and return the selected address and wait.
     pub fn next(&mut self, outcome: AttemptOutcome) -> (String, Duration) {
         let mut delay = Duration::ZERO;

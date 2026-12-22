@@ -31,6 +31,8 @@ pub enum ControlError {
     LiveOwnerRequired,
     #[error("tether control request is invalid")]
     Protocol,
+    #[error("tether state directory path is too long for its control socket; use a shorter path")]
+    SocketPath,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -100,9 +102,21 @@ pub struct AddressUpdateRequest {
     pub addresses: Vec<String>,
 }
 
+/// Wait after a failed accept, so running out of descriptors does not keep
+/// the owner's loop busy.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The control socket path in `directory`, if the operating system accepts
+/// its length.
+pub fn socket_path(directory: &Path) -> Result<PathBuf> {
+    let path = directory.join(CONTROL_SOCKET);
+    std::os::unix::net::SocketAddr::from_pathname(&path).map_err(|_| ControlError::SocketPath)?;
+    Ok(path)
+}
+
 impl Control {
     pub fn bind(store: &Store) -> Result<Self> {
-        let path = store.directory().join(CONTROL_SOCKET);
+        let path = socket_path(store.directory())?;
         prepare_socket(&path)?;
         let listener = UnixListener::bind(&path)?;
         if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -114,7 +128,13 @@ impl Control {
     }
 
     pub async fn next(&mut self) -> Result<ControlRequest> {
-        let (mut stream, _) = self.listener.accept().await?;
+        let (mut stream, _) = match self.listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                return Err(error.into());
+            }
+        };
         let peer = peer_identity(&stream)?;
         let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
             .await
@@ -158,7 +178,8 @@ pub async fn request(directory: &Path, command: Frame) -> Result<Frame> {
 async fn request_once(directory: &Path, command: &Frame) -> Result<Frame> {
     Store::validate_existing_directory(directory)?;
     let socket_path = directory.join(CONTROL_SOCKET);
-    if socket_path.exists() {
+    let stale = socket_path.exists();
+    if stale {
         let socket = owned_socket(&socket_path)?;
         if let Ok(mut stream) = UnixStream::connect(&socket_path).await {
             validate_live_socket(&socket)?;
@@ -173,15 +194,15 @@ async fn request_once(directory: &Path, command: &Frame) -> Result<Frame> {
             }
             return Ok(response);
         }
-        // Nobody owns the socket while this process holds the store.
-        let mut store = Store::open(directory)?;
-        cleanup_owned_socket(&socket_path);
-        return handle_stopped(&mut store, command.clone());
     }
     if requires_live_owner(command.operation) {
         return Err(ControlError::LiveOwnerRequired);
     }
     let mut store = Store::open(directory)?;
+    if stale {
+        // Nobody owns the socket while this process holds the store.
+        cleanup_owned_socket(&socket_path);
+    }
     handle_stopped(&mut store, command.clone())
 }
 
@@ -569,7 +590,17 @@ mod tests {
         drop(control);
         drop(store);
 
+        // Only a running owner can approve, whatever a crash left behind.
         drop(crashed(&socket));
+        assert!(socket.exists());
+        let approve = Frame {
+            operation: Operation::Approve,
+            ..status.clone()
+        };
+        assert!(matches!(
+            request(directory.path(), approve).await,
+            Err(ControlError::LiveOwnerRequired)
+        ));
         let reply = request(directory.path(), status.clone()).await.unwrap();
         assert_eq!(reply.operation, Operation::StatusResponse);
         assert!(!socket.exists());

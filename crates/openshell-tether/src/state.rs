@@ -244,6 +244,13 @@ impl EnrollmentRecord {
         matches!(self.publication_phase, Phase::Issued | Phase::Committed)
     }
 
+    /// Whether the laptop cannot tell if the gateway committed, so that only
+    /// the gateway's owner can end the pairing it may hold.
+    #[must_use]
+    pub fn commitment_unknown(&self) -> bool {
+        self.possibly_committed() && !self.committed()
+    }
+
     /// When this enrollment can no longer be finished: with its credential
     /// once the gateway may have committed it, and with its invitation before.
     #[must_use]
@@ -436,8 +443,8 @@ pub fn validate_transition(current: Option<&Record>, next: &Record) -> Result<()
     let allowed = match (current, next) {
         (None, Record::Invitation(_) | Record::Grant(_) | Record::ListenerState(_))
         | (Some(Record::Invitation(_)), Record::Invitation(_) | Record::Enrollment(_)) => true,
-        // A fresh invitation may replace an enrollment the gateway never
-        // committed. Callers check that its invitation has expired.
+        // A fresh invitation may replace an enrollment the laptop does not
+        // know to be committed. Callers check that its invitation has expired.
         (Some(Record::Enrollment(enrollment)), Record::Invitation(_)) => !enrollment.committed(),
         (
             Some(current @ Record::Enrollment(_)),
@@ -445,10 +452,10 @@ pub fn validate_transition(current: Option<&Record>, next: &Record) -> Result<()
         )
         | (Some(current @ Record::Grant(_)), Record::Grant(_) | Record::Revocation(_))
         | (Some(current @ Record::ListenerState(_)), Record::Revocation(_)) => continues(current),
-        // The laptop owner may withdraw an enrollment. One the gateway never
-        // committed, or whose credential expired before the decision, leaves
-        // nothing to deliver; otherwise the gateway may hold the commitment
-        // and must learn of the withdrawal.
+        // The laptop owner may withdraw an enrollment. One the laptop does not
+        // know to be committed, or whose credential expired before the
+        // decision, owes no delivery; otherwise the gateway holds the
+        // commitment and must learn of the withdrawal.
         (Some(Record::Enrollment(enrollment)), Record::Revocation(revoked)) => {
             let owed = enrollment.committed()
                 && revoked.decided_at_ms < enrollment.credential_expires_at_ms;
@@ -656,6 +663,7 @@ mod tests {
             enrollment.expires_at_ms = 1;
             enrollment.credential_expires_at_ms = 2;
             assert_eq!(enrollment.possibly_committed(), possibly_committed);
+            assert_eq!(enrollment.commitment_unknown(), phase == Phase::Issued);
             assert_eq!(
                 enrollment.recovery_expires_at_ms(),
                 if possibly_committed { 2 } else { 1 }

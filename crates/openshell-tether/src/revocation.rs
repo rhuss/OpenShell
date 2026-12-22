@@ -60,7 +60,8 @@ pub fn withdraw(store: &mut Store, id: PairId, generation: Generation) -> Result
 /// A gateway grant the gateway never committed (phase `Issued` or
 /// `Prepared`) is withdrawn with no delivery obligation: the laptop never
 /// received a commitment and has no listener to inform. A laptop enrollment
-/// the gateway never committed is discarded the same way, and so are a
+/// not known to be committed is discarded the same way (see
+/// [`crate::state::EnrollmentRecord::commitment_unknown`]), and so are a
 /// committed laptop enrollment and a laptop pairing whose dedicated
 /// credential has expired, because the gateway never dials an expired
 /// pairing. Every other withdrawal, including an unexpired committed laptop
