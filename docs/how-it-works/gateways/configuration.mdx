@@ -59,6 +59,7 @@ On the gateway host, use
 `openshell tether addresses --state-dir DIR --address HOST:PORT` to replace
 the dial list. Repeat `--address` in the desired order. The gateway keeps
 its current connection while it is healthy and uses the new list on reconnect.
+Approving the same invitation again also replaces the list.
 Run `openshell tether status --state-dir DIR -o json` as the service owner on
 either host to inspect the pairing and connection. The gateway reports its
 latest failure and next attempt while retrying. Run `openshell -g NAME status`
