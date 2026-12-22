@@ -851,4 +851,13 @@ impl russh::server::Handler for Shell {
     ) -> Result<(), Self::Error> {
         session.data(channel, data.to_vec())
     }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.exit_status_request(channel, 0)?;
+        session.close(channel)
+    }
 }
