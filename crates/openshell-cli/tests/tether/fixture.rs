@@ -255,22 +255,31 @@ impl Fixture {
         Ok(grant)
     }
 
-    /// Replace the laptop's published pairing with the committed enrollment
-    /// it saved before publishing, as if enrollment stopped in between.
-    /// Returns the name of the new laptop state directory.
-    pub fn stage_committed_laptop(&mut self) -> Result<&'static str> {
-        use openshell_tether::Record;
-        use openshell_tether::state::{EnrollmentRecord, InvitationRecord};
-        use std::os::unix::fs::PermissionsExt;
-
-        const STAGED: &str = "lap-committed";
-        let Some(Record::ListenerState(listener)) =
+    /// The laptop's published pairing.
+    pub fn saved_listener(&self) -> Result<openshell_tether::state::ListenerStateRecord> {
+        let Some(openshell_tether::Record::ListenerState(listener)) =
             openshell_tether::Store::open(&self.state)?.read()?
         else {
             anyhow::bail!("missing laptop listener state");
         };
+        Ok(listener)
+    }
+
+    /// Replace the laptop's state with the enrollment in `phase` that it saved
+    /// before publishing `listener`, as if enrollment stopped in between. Its
+    /// new directory `name` also holds a staged user key.
+    pub fn stage_laptop_enrollment(
+        &mut self,
+        listener: openshell_tether::state::ListenerStateRecord,
+        name: &'static str,
+        phase: openshell_tether::wire::Phase,
+    ) -> Result<&'static str> {
+        use openshell_tether::Record;
+        use openshell_tether::state::{EnrollmentRecord, InvitationRecord};
+        use std::os::unix::fs::PermissionsExt;
+
         let grant = self.saved_grant()?;
-        let staged = self.path().join(STAGED);
+        let staged = self.path().join(name);
         std::fs::create_dir(&staged)?;
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
         let mut store = openshell_tether::Store::open(&staged)?;
@@ -306,13 +315,14 @@ impl Fixture {
                 issued_leaf_digest: grant.issued_leaf_digest,
                 server_ca: grant.server_ca,
                 subject: grant.subject,
-                publication_phase: openshell_tether::wire::Phase::Committed,
+                publication_phase: phase,
                 credential_expires_at_ms: grant.expires_at_ms,
                 commit_receipt: grant.commit_receipt,
             }),
         )?;
+        std::fs::write(staged.join("user-key.pem"), "staged key")?;
         self.state = staged;
-        Ok(STAGED)
+        Ok(name)
     }
 
     /// The laptop's saved withdrawal.

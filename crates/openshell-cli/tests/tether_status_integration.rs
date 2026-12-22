@@ -187,6 +187,54 @@ async fn tether_status_contract() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tether_startup_faults_name_the_cause() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut fixture = Fixture::paired().await?;
+    let listen = async |fixture: &Fixture, name: &str| -> Result<String> {
+        let state = fixture.path().join(name);
+        let output = fixture
+            .run(&["tether", "listen", "--state-dir", state.to_str().unwrap()])
+            .await?;
+        assert!(!output.status.success(), "{name} started a listener");
+        Ok(String::from_utf8(output.stderr)?)
+    };
+
+    // A second listener fails, and the first keeps serving.
+    let error = listen(&fixture, "lap").await?;
+    assert!(error.contains("already locked"), "{error}");
+    fixture.wait_authenticated().await?;
+
+    for (name, mode, state, cause) in [
+        ("unpaired", 0o700, None, "run tether invite first"),
+        ("shared", 0o755, None, "invalid permissions"),
+        ("damaged", 0o700, Some("{"), "malformed"),
+    ] {
+        let directory = fixture.path().join(name);
+        std::fs::create_dir(&directory)?;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode))?;
+        if let Some(contents) = state {
+            let path = directory.join("state.json");
+            std::fs::write(&path, contents)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let error = listen(&fixture, name).await?;
+        assert!(error.contains(cause), "{name}: {error}");
+    }
+
+    let saved = {
+        fixture.stop_listener().await?;
+        fixture.saved_listener()?
+    };
+    let _occupied = TcpListener::bind(&saved.listen_address).await?;
+    let error = listen(&fixture, "lap").await?;
+    assert!(error.contains("tether network listener"), "{error}");
+    // The failed start released the local port.
+    TcpListener::bind(&saved.local_address).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn tether_diagnosis() -> Result<()> {
     let gateway_audit = GatewayAudit::default();
     tracing::subscriber::set_global_default(

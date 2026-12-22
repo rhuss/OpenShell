@@ -136,7 +136,7 @@ pub(super) fn discard_retired(state_dir: &Path) -> Result<()> {
 /// A directory in use by another process is left alone, because that process
 /// answers for its key.
 pub(super) fn discard_revoked(state_dir: &Path) -> Result<()> {
-    let Ok(store) = Store::open(state_dir) else {
+    let Ok(store) = Store::open_existing(state_dir) else {
         return Ok(());
     };
     let path = key_path(state_dir);

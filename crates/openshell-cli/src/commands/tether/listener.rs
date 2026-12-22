@@ -30,6 +30,16 @@ use super::enroll::{parse_local_address, parse_network_address};
 use super::staging::reconcile_published;
 use super::status::ListenerDiagnostics;
 
+/// Logged when the listener stops because its withdrawal is complete.
+const WITHDRAWN: &str = "Tether pairing revoked. Run tether invite to enroll again.";
+
+/// Time a live session has to answer when the paired gateway connects again.
+/// It leaves most of the candidate budget for setting up the replacement.
+const STALE_SESSION_PROBE: Duration = Duration::from_secs(3);
+
+/// An authenticated gateway connection and the deadline of its setup.
+type Verified = (Channel, Instant);
+
 struct Listener {
     peer: PeerListener,
     local: TcpListener,
@@ -51,7 +61,7 @@ struct Exchange {
 
 impl PeerListener {
     /// Authenticate one network candidate as the paired gateway.
-    async fn verify(&self, socket: TcpStream) -> Result<(Channel, Instant), FailureKind> {
+    async fn verify(&self, socket: TcpStream) -> Result<Verified, FailureKind> {
         let deadline = candidate_deadline(Instant::now());
         client_hello(&socket).await?;
         let channel = accept(
@@ -66,44 +76,64 @@ impl PeerListener {
         Ok((channel, deadline))
     }
 
-    /// Send `frame` on the first gateway session that completes setup.
-    async fn exchange(&self, frame: &Frame, diagnostics: &ListenerDiagnostics) -> Result<Exchange> {
-        let mut candidates = Candidates::new(&self.network, |socket| self.verify(socket));
+    /// Send `frame` on the first gateway session that completes setup,
+    /// starting with the already authenticated connection in `next`.
+    async fn exchange<S, F>(
+        &self,
+        frame: &Frame,
+        gateways: &mut Candidates<'_, S, F>,
+        mut next: Option<Verified>,
+        diagnostics: &ListenerDiagnostics,
+    ) -> Result<Exchange>
+    where
+        S: FnMut(TcpStream) -> F,
+        F: Future<Output = Result<Verified, FailureKind>>,
+    {
         loop {
-            let candidate = candidates.next().await.into_diagnostic()?;
-            let (channel, deadline) = match candidate {
-                Ok(verified) => verified,
-                Err(failure) => {
-                    diagnostics.failed(frame.pair_id, failure);
-                    continue;
-                }
+            let candidate = match next.take() {
+                Some(verified) => Ok(verified),
+                None => gateways.next().await.into_diagnostic()?,
             };
-            let setup = async {
-                let session = Session::open(channel, Side::Laptop, self.commit_receipt)
-                    .await
-                    .map_err(|_| FailureKind::Protocol)?;
-                let response = session
-                    .control(frame.clone())
-                    .await
-                    .map_err(|_| FailureKind::Protocol)?;
-                if response.pair_id != frame.pair_id
-                    || response.enrollment_id != frame.enrollment_id
-                    || response.receipt.is_none_or(|receipt| receipt == [0; 32])
-                {
-                    return Err(FailureKind::PeerVerification);
-                }
-                Ok(Exchange {
-                    session,
-                    response,
-                    deadline,
-                })
+            let result = match candidate {
+                Ok(verified) => self.set_up(verified, frame).await,
+                Err(failure) => Err(failure),
             };
-            match tokio::time::timeout_at(deadline, setup).await {
-                Ok(Ok(exchange)) => return Ok(exchange),
-                Ok(Err(failure)) => diagnostics.failed(frame.pair_id, failure),
-                Err(_) => diagnostics.failed(frame.pair_id, FailureKind::Timeout),
+            match result {
+                Ok(exchange) => return Ok(exchange),
+                Err(failure) => diagnostics.failed(frame.pair_id, failure),
             }
         }
+    }
+
+    /// Open a session on an authenticated connection and send `frame` first.
+    async fn set_up(
+        &self,
+        (channel, deadline): Verified,
+        frame: &Frame,
+    ) -> Result<Exchange, FailureKind> {
+        let setup = async {
+            let session = Session::open(channel, Side::Laptop, self.commit_receipt)
+                .await
+                .map_err(|_| FailureKind::Protocol)?;
+            let response = session
+                .control(frame.clone())
+                .await
+                .map_err(|_| FailureKind::Protocol)?;
+            if response.pair_id != frame.pair_id
+                || response.enrollment_id != frame.enrollment_id
+                || response.receipt.is_none_or(|receipt| receipt == [0; 32])
+            {
+                return Err(FailureKind::PeerVerification);
+            }
+            Ok(Exchange {
+                session,
+                response,
+                deadline,
+            })
+        };
+        tokio::time::timeout_at(deadline, setup)
+            .await
+            .unwrap_or(Err(FailureKind::Timeout))
     }
 
     async fn bind_withdrawal(
@@ -192,50 +222,70 @@ impl Listener {
         diagnostics: &ListenerDiagnostics,
     ) -> Result<Option<Exchange>> {
         tokio::pin!(shutdown);
+        let mut gateways = Candidates::new(&self.peer.network, |socket| self.peer.verify(socket));
+        let mut replacement = None;
         eprintln!("Tether listener waiting for gateway.");
         'waiting: loop {
-            let connect = self.peer.exchange(&self.publication, diagnostics);
-            tokio::pin!(connect);
-            let session = loop {
-                tokio::select! {
-                    biased;
-                    () = &mut shutdown => return Ok(None),
-                    session = &mut connect => {
-                        let exchange = session?;
-                        match exchange.response.operation {
-                            Operation::Revoke => return Ok(Some(exchange)),
-                            Operation::PublicationAcknowledged
-                                if exchange.response.receipt == self.publication.receipt =>
-                            {
-                                break Arc::new(exchange.session);
+            let session = {
+                let connect = self.peer.exchange(
+                    &self.publication,
+                    &mut gateways,
+                    replacement.take(),
+                    diagnostics,
+                );
+                tokio::pin!(connect);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => return Ok(None),
+                        session = &mut connect => {
+                            let exchange = session?;
+                            match exchange.response.operation {
+                                Operation::Revoke => return Ok(Some(exchange)),
+                                Operation::PublicationAcknowledged
+                                    if exchange.response.receipt == self.publication.receipt =>
+                                {
+                                    break Arc::new(exchange.session);
+                                }
+                                _ => {
+                                    diagnostics
+                                        .failed(self.publication.pair_id, FailureKind::Protocol);
+                                    continue 'waiting;
+                                }
                             }
-                            _ => {
-                                diagnostics.failed(self.publication.pair_id, FailureKind::Protocol);
-                                continue 'waiting;
-                            }
+                        },
+                        socket = next_connection(&self.local) => {
+                            // Fail promptly while unauthenticated or disconnected.
+                            drop(socket.into_diagnostic()?);
                         }
-                    },
-                    socket = next_connection(&self.local) => {
-                        // Fail promptly while unauthenticated or disconnected.
-                        drop(socket.into_diagnostic()?);
                     }
                 }
             };
             diagnostics.connected(session.observe());
             eprintln!("Tether gateway connected.");
             let mut clients = JoinSet::new();
+            // Whether the session answers while `replacement` waits for it.
+            let mut answers: Pin<Box<dyn Future<Output = bool> + Send>> =
+                Box::pin(std::future::pending());
             let stopping = loop {
                 tokio::select! {
                     biased;
                     () = &mut shutdown => break true,
                     () = session.closed() => break false,
+                    healthy = &mut answers, if replacement.is_some() => {
+                        if !healthy {
+                            break false;
+                        }
+                        replacement = None;
+                    }
                     Some(_) = clients.join_next(), if !clients.is_empty() => {}
                     // Local clients come before peer candidates, so a flood
                     // of unauthenticated network connections cannot starve
-                    // them. Unaccepted peers wait in the backlog.
+                    // them.
                     socket = next_connection(&self.local) => {
                         let mut socket = socket.into_diagnostic()?;
                         if clients.len() >= MAX_CLIENT_STREAMS {
+                            diagnostics.client_refused();
                             continue;
                         }
                         let session = session.clone();
@@ -245,13 +295,27 @@ impl Listener {
                             }
                         });
                     }
-                    socket = next_connection(&self.peer.network) => {
-                        // A second candidate cannot replace a live connection.
-                        drop(socket.into_diagnostic()?);
+                    candidate = gateways.next() => {
+                        // The paired gateway connects again only after it lost
+                        // this session, which the laptop may not know yet. A
+                        // session that still answers keeps its place, and no
+                        // other peer gets this far.
+                        if let Ok(verified) = candidate.into_diagnostic()?
+                            && replacement.is_none()
+                        {
+                            replacement = Some(verified);
+                            let session = session.clone();
+                            answers = Box::pin(async move {
+                                tokio::time::timeout(STALE_SESSION_PROBE, session.delivered())
+                                    .await
+                                    .is_ok_and(|answer| answer.is_ok())
+                            });
+                        }
                     }
                 }
             };
 
+            drop(answers);
             session.close();
             clients.shutdown().await;
             if let Some(session) = Arc::into_inner(session) {
@@ -437,13 +501,14 @@ pub async fn run_listener(mut store: Store) -> Result<()> {
             .ok_or_else(|| miette!("missing withdrawal generation"))?;
         let result = withdraw_with_receipt(&mut store, id, generation, response.receipt);
         if let Err(error) = result {
-            tracing::warn!(%error, "failed to persist tether withdrawal");
+            diagnostics.withdrawal_not_saved(&error);
         } else {
             let confirmation = tokio::select! {
                 () = &mut shutdown => return Ok(()),
                 result = confirm_exchange(&mut store, exchange) => result,
             };
             if confirmation.is_ok() {
+                eprintln!("{WITHDRAWN}");
                 return Ok(());
             }
         }
@@ -465,7 +530,7 @@ async fn run_withdrawal_listener(
         return Ok(());
     }
     let Some(expires_at_ms) = record.delivery_expires_at_ms() else {
-        eprintln!("Tether pairing revoked. Run tether invite to enroll again.");
+        eprintln!("{WITHDRAWN}");
         return Ok(());
     };
     let bind = async {
@@ -508,7 +573,7 @@ async fn flush_withdrawal(
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<bool> {
     while let Err(error) = store.flush_withdrawal() {
-        tracing::warn!(%error, "failed to persist tether withdrawal");
+        diagnostics.withdrawal_not_saved(&error);
         let retry = tokio::time::sleep(Duration::from_secs(1));
         let step = with_owner(store, owner, diagnostics, shutdown.as_mut(), false, retry).await?;
         if !matches!(step, Step::Done(())) {
@@ -557,13 +622,17 @@ async fn serve_pending(
             return Err(miette!("missing tether withdrawal"));
         };
         let Some(expires_at_ms) = revoked.delivery_expires_at_ms() else {
-            eprintln!("Tether pairing revoked. Run tether invite to enroll again.");
+            eprintln!("{WITHDRAWN}");
             return Ok(());
         };
         let frame = revoked.frame(Operation::Revoke);
         let connect = async {
             tokio::select! {
-                exchange = peer.exchange(&frame, diagnostics) => Some(exchange),
+                exchange = async {
+                    let mut gateways =
+                        Candidates::new(&peer.network, |socket| peer.verify(socket));
+                    peer.exchange(&frame, &mut gateways, None, diagnostics).await
+                } => Some(exchange),
                 () = wait_until_ms(expires_at_ms) => None,
             }
         };
@@ -587,7 +656,10 @@ async fn serve_pending(
             result = confirm_exchange(&mut store, exchange) => result,
         };
         match confirmation {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                eprintln!("{WITHDRAWN}");
+                return Ok(());
+            }
             Err(error) => tracing::debug!(%error, "tether withdrawal confirmation pending"),
         }
     }
@@ -743,24 +815,29 @@ mod tests {
 
         /// Connect as the paired gateway and acknowledge the publication.
         async fn connect_gateway(&self) -> Session {
+            self.connect_gateway_at(self.network).await.unwrap()
+        }
+
+        /// Connect through `address`. Fails if the laptop refuses the session.
+        async fn connect_gateway_at(&self, address: SocketAddr) -> Result<Session> {
             let trust = PeerTrust::new(
                 self.laptop.ca_der(),
                 self.laptop.leaf_digest(),
                 Some("laptop.tether.invalid"),
             );
             let channel = dial(
-                &self.network.to_string(),
+                &address.to_string(),
                 &trust,
                 &self.gateway,
                 ChannelPurpose::Active,
                 candidate_deadline(Instant::now()),
             )
             .await
-            .unwrap();
+            .into_diagnostic()?;
             let mut peer = Session::open(channel, Side::Gateway, [2; 32])
                 .await
-                .unwrap();
-            let mut control = peer.next().await.unwrap();
+                .into_diagnostic()?;
+            let mut control = peer.next().await.into_diagnostic()?;
             let publication = openshell_tether::wire::read_frame(&mut control)
                 .await
                 .unwrap()
@@ -782,7 +859,7 @@ mod tests {
             .await
             .unwrap();
             control.shutdown().await.unwrap();
-            peer
+            Ok(peer)
         }
 
         /// Connect a local client once the listener admits client streams.
@@ -887,6 +964,73 @@ mod tests {
         result.expect("tether lifecycle test timed out");
         TcpListener::bind(local).await.unwrap();
         TcpListener::bind(network).await.unwrap();
+    }
+
+    /// Relay one connection to `target`. Once the returned switch is on, both
+    /// ends stay open and nothing passes, as after a laptop changes networks.
+    async fn silent_route(target: SocketAddr) -> (SocketAddr, oneshot::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (silence, silenced) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut gateway, _) = listener.accept().await.unwrap();
+            let mut laptop = connect_tcp_nodelay_best_effort(target).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut gateway, &mut laptop) => {}
+                _ = silenced => std::future::pending::<()>().await,
+            }
+        });
+        (address, silence)
+    }
+
+    #[tokio::test]
+    async fn tether_replacement_ends_only_a_stale_session() {
+        let pairing = Pairing::new().await;
+        let (stop, service) = pairing.serve().await;
+        let (route, silence) = silent_route(pairing.network).await;
+        let mut first = pairing.connect_gateway_at(route).await.unwrap();
+        let (mut client, mut stream) = tokio::join!(pairing.local_client(b"ping"), async {
+            first.next().await.unwrap()
+        });
+        let mut payload = [0; 4];
+        stream.read_exact(&mut payload).await.unwrap();
+
+        // A second connection of the paired gateway leaves a healthy session
+        // and its clients alone.
+        let duplicate = tokio::time::timeout(
+            Duration::from_secs(8),
+            pairing.connect_gateway_at(pairing.network),
+        )
+        .await
+        .expect("the duplicate connection was neither served nor refused");
+        assert!(duplicate.is_err());
+        stream.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"pong");
+
+        // Once the old connection went silent, the gateway's next attempt
+        // succeeds without waiting for the probes to give up on it.
+        silence.send(()).unwrap();
+        let mut second = tokio::time::timeout(
+            Duration::from_secs(8),
+            pairing.connect_gateway_at(pairing.network),
+        )
+        .await
+        .expect("the replacement connection timed out")
+        .expect("a stale session refused its replacement");
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.read(&mut payload))
+            .await
+            .expect("a client of the stale session stayed open");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        let (_client, mut stream) = tokio::join!(pairing.local_client(b"next"), async {
+            second.next().await.unwrap()
+        });
+        stream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"next");
+
+        second.shutdown().await;
+        stop.send(()).unwrap();
+        service.await.unwrap().unwrap();
     }
 
     #[tokio::test]
