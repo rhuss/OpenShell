@@ -9,7 +9,7 @@ use clap::ValueEnum;
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_tether::control::inspect_response;
 use openshell_tether::diagnostics::{FailureLog, utc_now_ms};
-use openshell_tether::session::SessionObservation;
+use openshell_tether::session::{MAX_CLIENT_STREAMS, SessionObservation};
 use openshell_tether::state::Record;
 use openshell_tether::{FailureKind, Frame, Operation, PairId, Phase};
 use serde_json::Value;
@@ -124,6 +124,11 @@ pub(super) fn render(frame: &Frame, output: TetherStatusOutput) -> Result<String
             Phase::Waiting => "Check the approved route and gateway service.",
             Phase::Retrying => "Check connectivity to the approved laptop destinations.",
             Phase::VerificationFailed => "Check the approved addresses and paired peer identity.",
+            Phase::Incomplete
+                if status.side == openshell_tether::Side::Laptop && status.pairing_id.is_none() =>
+            {
+                "No gateway has claimed the invitation. If openshell tether invite is not running, run it again with a new --out file."
+            }
             Phase::Incomplete if status.side == openshell_tether::Side::Laptop => {
                 "Resume with openshell tether invite --resume --state-dir DIR."
             }
@@ -186,6 +191,32 @@ impl ListenerDiagnostics {
         }
     }
 
+    /// Report a local client that was closed because the session carries as
+    /// many streams as it can.
+    pub fn client_refused(&self) {
+        let mut observed = self.observed.lock().unwrap();
+        if observed
+            .failures
+            .should_emit(FailureKind::ResourceExhausted, Instant::now())
+        {
+            eprintln!(
+                "Tether listener refused a local client: all {MAX_CLIENT_STREAMS} streams are in use."
+            );
+        }
+    }
+
+    /// Report a withdrawal that could not be saved. The listener retries it
+    /// every second.
+    pub fn withdrawal_not_saved(&self, error: &impl std::fmt::Display) {
+        let mut observed = self.observed.lock().unwrap();
+        if observed
+            .failures
+            .should_emit(FailureKind::Internal, Instant::now())
+        {
+            eprintln!("Tether listener failed to save the withdrawal: {error}. Retrying.");
+        }
+    }
+
     pub fn response(&self, command: &Frame, record: Option<&Record>) -> Frame {
         let mut response = inspect_response(command, record);
         let status = response
@@ -220,9 +251,45 @@ mod tests {
     use openshell_tether::wire::RevocationStatus;
 
     #[test]
+    fn tether_unclaimed_invitation_is_not_resumable() {
+        let query = Frame {
+            operation: Operation::StatusRequest,
+            status: None,
+            ..stopped_laptop([0xab; 32])
+        };
+        let invitation = Record::Invitation(openshell_tether::state::InvitationRecord {
+            invitation_id: [1; 32],
+            expires_at_ms: 4_000_000_000_000,
+            secret_digest: [2; 32],
+            laptop_transport_ca: vec![3],
+            laptop_transport_leaf_digest: [4; 32],
+            user_key_digest: [5; 32],
+        });
+        let frame = inspect_response(&query, Some(&invitation));
+        let table = render(&frame, TetherStatusOutput::Table).unwrap();
+        assert!(table.contains("incomplete"), "{table}");
+        assert!(!table.contains("--resume"), "{table}");
+    }
+
+    #[test]
     fn tether_fingerprint_is_hex_in_every_output() {
         let digest = [0xab; 32];
-        let frame = Frame {
+        let frame = stopped_laptop(digest);
+        let json: Value =
+            serde_json::from_str(&render(&frame, TetherStatusOutput::Json).unwrap()).unwrap();
+        assert_eq!(json["peer_fingerprint"], fingerprint(&digest));
+        assert!(
+            render(&frame, TetherStatusOutput::Table)
+                .unwrap()
+                .contains(&format!(
+                    "Peer SHA-256 fingerprint  {}",
+                    fingerprint(&digest)
+                ))
+        );
+    }
+
+    fn stopped_laptop(digest: [u8; 32]) -> Frame {
+        Frame {
             version: 1,
             operation: Operation::StatusResponse,
             pair_id: None,
@@ -247,17 +314,6 @@ mod tests {
             data: None,
             failure: None,
             message: None,
-        };
-        let json: Value =
-            serde_json::from_str(&render(&frame, TetherStatusOutput::Json).unwrap()).unwrap();
-        assert_eq!(json["peer_fingerprint"], fingerprint(&digest));
-        assert!(
-            render(&frame, TetherStatusOutput::Table)
-                .unwrap()
-                .contains(&format!(
-                    "Peer SHA-256 fingerprint  {}",
-                    fingerprint(&digest)
-                ))
-        );
+        }
     }
 }
