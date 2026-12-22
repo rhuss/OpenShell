@@ -3,6 +3,7 @@
 //! Owner-only local control channel for tether state.
 
 use serde::{Deserialize, Serialize};
+use std::fs::Metadata;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -158,9 +159,9 @@ async fn request_once(directory: &Path, command: &Frame) -> Result<Frame> {
     Store::validate_existing_directory(directory)?;
     let socket_path = directory.join(CONTROL_SOCKET);
     if socket_path.exists() {
-        validate_owned_socket(&socket_path)?;
+        let socket = owned_socket(&socket_path)?;
         if let Ok(mut stream) = UnixStream::connect(&socket_path).await {
-            validate_live_socket(&socket_path)?;
+            validate_live_socket(&socket)?;
             let peer = peer_identity(&stream)?;
             if !peer.is_owner() {
                 return Err(ControlError::Forbidden);
@@ -197,10 +198,10 @@ impl Drop for Control {
 fn prepare_socket(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {
-            validate_owned_socket(path)?;
+            let socket = owned_socket(path)?;
             match std::os::unix::net::UnixStream::connect(path) {
                 Ok(_) => {
-                    validate_live_socket(path)?;
+                    validate_live_socket(&socket)?;
                     return Err(ControlError::AlreadyBound);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
@@ -215,24 +216,25 @@ fn prepare_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_owned_socket(path: &Path) -> Result<()> {
+/// Read the metadata of a path that must be a socket of this account.
+fn owned_socket(path: &Path) -> Result<Metadata> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.file_type().is_socket() || metadata.uid() != rustix::process::geteuid().as_raw() {
         return Err(ControlError::Forbidden);
     }
-    Ok(())
+    Ok(metadata)
 }
 
-/// Require the restricted mode on a socket that accepts connections.
-fn validate_live_socket(path: &Path) -> Result<()> {
-    if std::fs::symlink_metadata(path)?.permissions().mode() & 0o777 != 0o600 {
+/// Require the restricted mode on a socket that accepted a connection.
+fn validate_live_socket(socket: &Metadata) -> Result<()> {
+    if socket.permissions().mode() & 0o777 != 0o600 {
         return Err(ControlError::Forbidden);
     }
     Ok(())
 }
 
 fn cleanup_owned_socket(path: &Path) {
-    if validate_owned_socket(path).is_ok() {
+    if owned_socket(path).is_ok() {
         let _ = std::fs::remove_file(path);
     }
 }

@@ -347,18 +347,28 @@ async fn exchange_enrollment(
             Ok(Err(error)) => last_error = Some(error),
             Err(_) => last_error = Some(Error::transport("tether candidate deadline expired")),
         }
-        let saved = enrollment_grant(&*store.lock().await, approval, &record)?;
-        if let Some(grant) = saved.filter(|grant| {
-            matches!(
-                grant.phase,
-                Phase::Committed | Phase::Published | Phase::Active
-            )
-        }) {
+        // Once this approval committed the grant, the worker can finish the
+        // publication. A grant committed before it may belong to a laptop that
+        // resumes at another address, so try them all.
+        if !committed && let Some(grant) = committed_grant(store, approval, &record).await? {
             return Ok(grant);
         }
     }
+    if let Some(grant) = committed_grant(store, approval, &record).await? {
+        return Ok(grant);
+    }
     Err(last_error
         .unwrap_or_else(|| Error::config("no approved tether destinations were supplied")))
+}
+
+/// The saved grant for `invitation` once the gateway has committed it.
+async fn committed_grant(
+    store: &Mutex<Store>,
+    approval: &Approval,
+    invitation: &InvitationRecord,
+) -> Result<Option<GrantRecord>> {
+    let saved = enrollment_grant(&*store.lock().await, approval, invitation)?;
+    Ok(saved.filter(super::is_dialable))
 }
 
 fn issue_and_stage_grant(
@@ -1002,6 +1012,63 @@ mod tests {
         let mut mismatched = published;
         mismatched.receipt = Some([7; 32]);
         assert!(confirm_publication(&mut *store.lock().await, &mismatched).is_err());
+    }
+
+    #[tokio::test]
+    async fn tether_repeated_approval_tries_every_address() {
+        let directory = owner_tempdir();
+        let store = Mutex::new(Store::open(directory.path()).unwrap());
+        let (invitation, approved, signing_request, laptop, gateway) = test_material();
+        let mut committed =
+            super::super::ingress::tests::grant([6; 32], "alice", 4_000_000_000_000);
+        committed.generation = 1;
+        committed.phase = Phase::Committed;
+        committed.enrollment_id = invitation.record.invitation_id;
+        committed.laptop_transport_ca = laptop.ca_der().to_vec();
+        committed.laptop_transport_leaf_digest = laptop.leaf_digest();
+        committed.gateway_transport_identity = StoredTransportIdentity::from(&gateway);
+        committed.evidence_path = approved.evidence_path.display().to_string();
+        committed.evidence_key_digest = Some(approved.evidence_key_digest);
+        store
+            .lock()
+            .await
+            .commit(None, &Record::Grant(committed.clone()))
+            .unwrap();
+
+        // The commitment was lost, and the laptop resumes at the second
+        // address. Only the first one is refused.
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = refused.local_addr().unwrap().to_string();
+        drop(refused);
+        let (address, resumed) = spawn_laptop(
+            laptop,
+            gateway.clone(),
+            signing_request,
+            invitation.secret,
+            invitation.record.invitation_id,
+            Interruption::None,
+            Some(committed.pairing_id),
+        )
+        .await;
+        let routes = Routes::parse(&[unreachable.clone(), address]).unwrap();
+        let grant = enroll_gateway(&store, &approved, invitation.clone(), routes.clone())
+            .await
+            .unwrap();
+        let (receipt, _) = tokio::time::timeout(Duration::from_secs(5), resumed)
+            .await
+            .expect("the approval never reached the resuming laptop")
+            .unwrap();
+        assert_eq!(receipt, committed.commit_receipt);
+        assert_eq!(grant.addresses, routes.addresses());
+
+        // A laptop that already published answers no resume. The approval
+        // still saves the new list for the worker.
+        let routes = Routes::parse(&[unreachable]).unwrap();
+        let grant = enroll_gateway(&store, &approved, invitation, routes.clone())
+            .await
+            .unwrap();
+        assert_eq!(grant.commit_receipt, committed.commit_receipt);
+        assert_eq!(grant.addresses, routes.addresses());
     }
 
     #[tokio::test]
