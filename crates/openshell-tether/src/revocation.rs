@@ -3,7 +3,9 @@
 //! Durable, terminal withdrawal shared by the two paired owners.
 
 use crate::Digest;
-use crate::state::{Record, RevocationControl, RevocationEndpoint, RevocationRecord};
+use crate::state::{
+    Record, RevocationControl, RevocationEndpoint, RevocationRecord, WithdrawalDelivery,
+};
 use crate::store::{Store, StoreError};
 use crate::wire::{Frame, Generation, Operation, PairId, Phase, RevocationStatus, Side};
 
@@ -227,6 +229,9 @@ pub fn abandon_delivery(store: &mut Store, id: PairId) -> Result<RevocationRecor
         return Err(RevocationError::Pairing);
     }
     if revoked.control.is_none() {
+        if revoked.side == Side::Gateway {
+            store.clear_delivery()?;
+        }
         return Ok(revoked);
     }
     revoked.generation = revoked
@@ -268,10 +273,106 @@ pub fn confirm(store: &mut Store, receipt: &Frame) -> Result<RevocationRecord> {
     apply_confirmation(store, receipt, false)
 }
 
+/// The saved record as its owner acts on it.
+///
+/// A confirmed gateway withdrawal gets the control state of its saved
+/// [`WithdrawalDelivery`] back while the final reply is repeated. The expiry in
+/// that control state is the end of the repetition. Never save this record.
+pub fn observed_record(store: &Store) -> Result<Option<Record>> {
+    let mut record = store.read()?;
+    if let Some(Record::Revocation(revoked)) = &mut record
+        && revoked.side == Side::Gateway
+        && revoked.status == RevocationStatus::Confirmed
+        && revoked.control.is_none()
+        && let Some(delivery) = store.delivery()
+        && delivery.belongs_to(revoked)
+    {
+        let credential_expires_at_ms = delivery.ends_at_ms();
+        revoked.control = Some(RevocationControl {
+            credential_expires_at_ms,
+            ..delivery.control
+        });
+    }
+    Ok(record)
+}
+
+/// Bring a gateway withdrawal that the laptop confirmed into its saved form: a
+/// confirmed record without control state, and a [`WithdrawalDelivery`] next to
+/// it.
+///
+/// This moves the control state out of a record of an older build, for which
+/// the time of the confirmation is unknown and counts as `now_ms`. It also
+/// completes a confirmation that was interrupted between the two files, and
+/// removes a delivery file that the record does not account for. Returns
+/// whether it completed a confirmation.
+pub fn settle_confirmation(store: &mut Store, now_ms: i64) -> Result<bool> {
+    let revoked = match store.read()? {
+        Some(Record::Revocation(revoked)) if revoked.side == Side::Gateway => revoked,
+        _ => {
+            // Nothing refers to a leftover file, so it may also stay.
+            let _ = store.clear_delivery();
+            return Ok(false);
+        }
+    };
+    let delivery = store
+        .delivery()
+        .filter(|delivery| delivery.belongs_to(&revoked));
+    let interrupted = revoked.status == RevocationStatus::Pending && delivery.is_some();
+    match delivery {
+        // The clock was ahead when the laptop confirmed.
+        Some(delivery) if delivery.confirmed_at_ms > now_ms => {
+            let _ = store.save_delivery(&WithdrawalDelivery {
+                confirmed_at_ms: now_ms,
+                ..delivery
+            });
+        }
+        Some(_) => {}
+        None if revoked.status == RevocationStatus::Confirmed && revoked.control.is_some() => {
+            save_delivery(store, &revoked, now_ms);
+        }
+        None => {
+            let _ = store.clear_delivery();
+        }
+    }
+    if interrupted || (revoked.status == RevocationStatus::Confirmed && revoked.control.is_some()) {
+        store.stage_withdrawal(confirmed_without_control(revoked)?)?;
+    }
+    Ok(interrupted)
+}
+
+/// Save what the gateway needs to repeat its final reply for `revoked`.
+///
+/// The confirmation matters more than the repetition, so a failure here must
+/// not keep the caller from saving it.
+fn save_delivery(store: &mut Store, revoked: &RevocationRecord, confirmed_at_ms: i64) {
+    if let Some(control) = &revoked.control {
+        let _ = store.save_delivery(&WithdrawalDelivery {
+            pairing_id: revoked.pairing_id,
+            enrollment_id: revoked.enrollment_id,
+            receipt: revoked.receipt,
+            confirmed_at_ms,
+            control: control.clone(),
+        });
+    }
+}
+
+fn confirmed_without_control(revoked: RevocationRecord) -> Result<RevocationRecord> {
+    Ok(RevocationRecord {
+        generation: revoked
+            .generation
+            .checked_add(1)
+            .ok_or(RevocationError::Decision)?,
+        status: RevocationStatus::Confirmed,
+        control: None,
+        ..revoked
+    })
+}
+
 /// Persist the peer's confirmation before answering it.
 ///
 /// The control identity stays until the delivery exchange finishes, so that a
-/// lost answer can be repeated after a restart. [`confirm`] then removes it.
+/// lost answer can be repeated after a restart: in the record on the laptop,
+/// and in a [`WithdrawalDelivery`] on the gateway. [`confirm`] then removes it.
 pub fn record_confirmation(store: &mut Store, receipt: &Frame) -> Result<RevocationRecord> {
     apply_confirmation(store, receipt, true)
 }
@@ -293,15 +394,23 @@ fn apply_confirmation(
     {
         return Err(RevocationError::Receipt);
     }
-    if revoked.status == RevocationStatus::Pending || (!retain_control && revoked.control.is_some())
-    {
-        let expected = revoked.generation;
-        revoked.generation = expected.checked_add(1).ok_or(RevocationError::Decision)?;
-        revoked.status = RevocationStatus::Confirmed;
-        if !retain_control {
-            revoked.control = None;
-        }
+    let gateway = revoked.side == Side::Gateway;
+    if gateway && retain_control && revoked.status == RevocationStatus::Pending {
+        // Saved first: after a crash it proves the confirmation.
+        let now_ms = crate::diagnostics::utc_now_ms().ok_or(RevocationError::Decision)?;
+        save_delivery(store, &revoked, now_ms);
+    }
+    let drop_control = gateway || !retain_control;
+    if revoked.status == RevocationStatus::Pending || (drop_control && revoked.control.is_some()) {
+        let control = revoked.control.clone().filter(|_| !drop_control);
+        revoked = RevocationRecord {
+            control,
+            ..confirmed_without_control(revoked)?
+        };
         store.stage_withdrawal(revoked.clone())?;
+    }
+    if gateway && !retain_control {
+        store.clear_delivery()?;
     }
     Ok(revoked)
 }
@@ -480,6 +589,153 @@ mod tests {
             ..test_grant()
         });
         store.commit(Some(3), &replacement).unwrap();
+    }
+
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    fn saved_revocation(store: &Store) -> RevocationRecord {
+        match store.read().unwrap() {
+            Some(Record::Revocation(revoked)) => revoked,
+            other => panic!("unexpected record {other:?}"),
+        }
+    }
+
+    fn observed_control(store: &Store) -> Option<RevocationControl> {
+        match observed_record(store).unwrap() {
+            Some(Record::Revocation(revoked)) => revoked.control,
+            other => panic!("unexpected record {other:?}"),
+        }
+    }
+
+    /// A gateway withdrawal that the laptop has not confirmed yet.
+    fn pending_gateway_withdrawal(directory: &std::path::Path) -> (Store, RevocationRecord) {
+        let mut store = Store::open(directory).unwrap();
+        let grant = test_grant();
+        store.commit(None, &Record::Grant(grant.clone())).unwrap();
+        let revoked = withdraw(&mut store, grant.pairing_id, 1).unwrap();
+        (store, revoked)
+    }
+
+    #[test]
+    fn tether_confirmed_withdrawal_leaves_the_state_file() {
+        let directory = owner_tempdir();
+        let (mut store, revoked) = pending_gateway_withdrawal(directory.path());
+        let proof = revoked.frame(Operation::RevokeAcknowledged);
+        let before = crate::diagnostics::utc_now_ms().unwrap();
+        record_confirmation(&mut store, &proof).unwrap();
+        let after = crate::diagnostics::utc_now_ms().unwrap();
+        drop(store);
+
+        // An older build starts with this record. The retry survives.
+        let mut store = Store::open(directory.path()).unwrap();
+        let saved = saved_revocation(&store);
+        assert_eq!(saved.status, RevocationStatus::Confirmed);
+        assert!(saved.control.is_none());
+        let end = observed_control(&store).unwrap().credential_expires_at_ms;
+        assert!((before + DAY_MS..=after + DAY_MS).contains(&end));
+        assert!(!settle_confirmation(&mut store, after).unwrap());
+        assert_eq!(
+            observed_control(&store).unwrap().credential_expires_at_ms,
+            end
+        );
+
+        // A repeated proof keeps the time. The proven delivery ends it.
+        record_confirmation(&mut store, &proof).unwrap();
+        assert_eq!(
+            observed_control(&store).unwrap().credential_expires_at_ms,
+            end
+        );
+        confirm(&mut store, &proof).unwrap();
+        assert!(store.delivery().is_none());
+        assert!(observed_control(&store).is_none());
+        assert!(saved_revocation(&store) == saved);
+    }
+
+    #[test]
+    fn tether_interrupted_confirmation_is_completed() {
+        let directory = owner_tempdir();
+        let (mut store, revoked) = pending_gateway_withdrawal(directory.path());
+        // The gateway stopped after the first of the two files.
+        save_delivery(&mut store, &revoked, 1_000);
+        drop(store);
+        let mut store = Store::open(directory.path()).unwrap();
+        assert!(settle_confirmation(&mut store, 2_000).unwrap());
+        assert_eq!(saved_revocation(&store).status, RevocationStatus::Confirmed);
+        assert_eq!(
+            observed_control(&store).unwrap().credential_expires_at_ms,
+            1_000 + DAY_MS
+        );
+        assert!(!settle_confirmation(&mut store, 2_000).unwrap());
+
+        // The file of another withdrawal confirms nothing.
+        let other_directory = owner_tempdir();
+        let (mut other, pending) = pending_gateway_withdrawal(other_directory.path());
+        other.save_delivery(&store.delivery().unwrap()).unwrap();
+        assert!(!settle_confirmation(&mut other, 2_000).unwrap());
+        assert!(saved_revocation(&other) == pending);
+        assert!(other.delivery().is_none());
+    }
+
+    #[test]
+    fn tether_reply_retry_time_is_limited() {
+        let directory = owner_tempdir();
+        let (mut store, revoked) = pending_gateway_withdrawal(directory.path());
+        let proof = revoked.frame(Operation::RevokeAcknowledged);
+        record_confirmation(&mut store, &proof).unwrap();
+        let mut delivery = store.delivery().unwrap();
+        // The withdrawn credential expires first.
+        delivery.control.credential_expires_at_ms = delivery.confirmed_at_ms + 5;
+        assert_eq!(delivery.ends_at_ms(), delivery.confirmed_at_ms + 5);
+        // A clock that was ahead does not stretch the limit.
+        let now = delivery.confirmed_at_ms - 10 * DAY_MS;
+        settle_confirmation(&mut store, now).unwrap();
+        assert_eq!(
+            observed_control(&store).unwrap().credential_expires_at_ms,
+            now + DAY_MS
+        );
+        // Giving up removes the file and keeps the decision.
+        let abandoned = abandon_delivery(&mut store, revoked.pairing_id).unwrap();
+        assert_eq!(abandoned.receipt, revoked.receipt);
+        assert!(store.delivery().is_none());
+    }
+
+    #[test]
+    fn tether_older_confirmed_record_moves_its_control() {
+        let line = include_str!("../testdata/state-v1.jsonl")
+            .lines()
+            .find(|line| line.contains("\"dial\"") && line.contains("\"confirmed\""))
+            .unwrap();
+        let directory = owner_tempdir();
+        let path = directory.path().join("state.json");
+        std::fs::write(&path, line).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let older = saved_revocation(&store);
+        assert!(!settle_confirmation(&mut store, 1_000).unwrap());
+        let moved = saved_revocation(&store);
+        assert!(moved.control.is_none());
+        assert_eq!(moved.receipt, older.receipt);
+        let delivery = store.delivery().unwrap();
+        assert_eq!(delivery.confirmed_at_ms, 1_000);
+        assert!(Some(delivery.control) == older.control);
+    }
+
+    #[test]
+    fn tether_new_grant_removes_the_delivery() {
+        let directory = owner_tempdir();
+        let (mut store, revoked) = pending_gateway_withdrawal(directory.path());
+        let proof = revoked.frame(Operation::RevokeAcknowledged);
+        record_confirmation(&mut store, &proof).unwrap();
+        assert!(store.delivery().is_some());
+        let replacement = Record::Grant(GrantRecord {
+            pairing_id: PairId([12; 16]),
+            enrollment_id: [13; 32],
+            generation: 4,
+            ..test_grant()
+        });
+        store.commit(Some(3), &replacement).unwrap();
+        assert!(store.delivery().is_none());
+        assert!(observed_record(&store).unwrap() == Some(replacement));
     }
 
     #[test]

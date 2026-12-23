@@ -11,7 +11,9 @@ use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 
-use crate::revocation::{RevocationError, abandon_expired_laptop_delivery, withdraw};
+use crate::revocation::{
+    RevocationError, abandon_expired_laptop_delivery, observed_record, withdraw,
+};
 use crate::state::Record;
 use crate::store::Store;
 use crate::wire::{
@@ -314,7 +316,7 @@ fn requires_live_owner(operation: Operation) -> bool {
 fn handle_stopped(store: &mut Store, command: Frame) -> Result<Frame> {
     match command.operation {
         Operation::StatusRequest => {
-            let record = store.read()?;
+            let record = observed_record(store)?;
             Ok(inspect_response(&command, record.as_ref()))
         }
         Operation::Revoke => revoke_stopped(store, command),

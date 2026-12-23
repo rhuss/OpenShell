@@ -100,6 +100,11 @@ pub enum TetherEvent<'a> {
     /// The withdrawn credential expired before the laptop confirmed the
     /// withdrawal, so the gateway stopped delivering it.
     DeliveryAbandoned,
+    /// The laptop confirmed a withdrawal, but the gateway's final reply may be
+    /// lost. The gateway repeats it until `until_ms` at the latest.
+    ReplyRetryStarted { until_ms: i64 },
+    /// The gateway stopped repeating its final reply.
+    ReplyRetryEnded { reason: &'static str },
     /// An outbound session to the laptop became active.
     Connected {
         address: &'a str,
@@ -184,6 +189,20 @@ pub fn tether_event(pair: PairId, event: TetherEvent<'_>) {
         TetherEvent::Expired => lifecycle(StateId::Disabled, "tether_expired").build(),
         TetherEvent::DeliveryAbandoned => {
             lifecycle(StateId::Disabled, "tether_withdrawal_delivery_abandoned").build()
+        }
+        TetherEvent::ReplyRetryStarted { until_ms } => {
+            let mut builder = lifecycle(StateId::Disabled, "tether_withdrawal_reply_retry_started");
+            if let Ok(until) = jiff::Timestamp::from_millisecond(until_ms) {
+                builder = builder.unmapped("retry_until", until.to_string());
+            }
+            builder.build()
+        }
+        TetherEvent::ReplyRetryEnded { reason } => {
+            let action = "tether_withdrawal_reply_retry_ended";
+            lifecycle(StateId::Disabled, action)
+                .unmapped("reason", reason)
+                .message(format!("{action} for pairing {pairing} ({reason})"))
+                .build()
         }
         TetherEvent::Connected {
             address,

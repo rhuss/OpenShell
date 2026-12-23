@@ -114,7 +114,8 @@ host to withdraw the pairing, even if the laptop profile has been removed.
 Gateway-side revocation immediately withdraws the dedicated credential. The
 gateway keeps dialing the laptop with backoff to deliver the withdrawal and
 reports it as pending until the laptop confirms or the withdrawn credential
-expires. A laptop-side withdrawal closes local access immediately and reports
+expires. If its final reply to a confirmed withdrawal may be lost, the gateway
+repeats it for up to 24 hours. A laptop-side withdrawal closes local access immediately and reports
 pending confirmation until the gateway reconnects to
 `openshell tether listen --state-dir DIR` or the withdrawn credential expires.
 Run the same command again to check completion. The command exits with code 3
