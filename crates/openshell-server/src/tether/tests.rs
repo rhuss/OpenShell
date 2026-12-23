@@ -1053,6 +1053,11 @@ async fn tether_lost_final_withdrawal_reply_is_repeated() {
     peer.shutdown().await;
     lost.send_replace(false);
 
+    // The state file reads like a finished withdrawal, so that an older build
+    // starts with it. What the retry needs is saved next to it.
+    assert!(saved_json(directory.path(), "state.json")["record"]["control"].is_null());
+    assert!(directory.path().join(DELIVERY_FILE).exists());
+
     // The laptop still waits for the reply, also after the gateway restarts.
     // Its next contact finishes the same withdrawal and nothing else.
     for restart in [false, true] {
@@ -1092,12 +1097,287 @@ async fn tether_lost_final_withdrawal_reply_is_repeated() {
         .filter_map(|event| event["state"].as_str().map(str::to_owned))
         .filter(|state| state.contains("revoked") || state.contains("withdrawal"))
         .collect();
-    assert_eq!(states, ["tether_revoked", "tether_withdrawal_confirmed"]);
+    // Each gateway process reports its own retry once.
+    assert_eq!(
+        states,
+        [
+            "tether_revoked",
+            "tether_withdrawal_confirmed",
+            "tether_withdrawal_reply_retry_started",
+            "tether_withdrawal_reply_retry_started",
+            "tether_withdrawal_reply_retry_ended",
+        ]
+    );
+    assert!(!directory.path().join(DELIVERY_FILE).exists());
     let Some(Record::Revocation(saved)) = Store::open(directory.path()).unwrap().read().unwrap()
     else {
         panic!("withdrawal record missing");
     };
     assert!(saved.control.is_none());
+}
+
+const DELIVERY_FILE: &str = "withdrawal-delivery.json";
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn saved_json(directory: &Path, name: &str) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(directory.join(name)).unwrap()).unwrap()
+}
+
+fn save_private(path: &Path, contents: &[u8]) {
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Save a withdrawal of `grant` that the laptop confirmed at
+/// `confirmed_at_ms`, and whose final reply may have been lost. Returns the
+/// contents of the delivery file.
+fn save_unproven_delivery(
+    directory: &Path,
+    grant: &GrantRecord,
+    confirmed_at_ms: i64,
+) -> serde_json::Value {
+    commit_grant(directory, grant);
+    let mut store = Store::open(directory).unwrap();
+    let revoked = revoke_stopped(&mut store, frame(Operation::Revoke)).unwrap();
+    let pending = saved_json(directory, "state.json");
+    confirm(&mut store, &revoked).unwrap();
+    let record = &pending["record"];
+    let delivery = serde_json::json!({
+        "version": 1,
+        "delivery": {
+            "pairing_id": record["pairing_id"],
+            "enrollment_id": record["enrollment_id"],
+            "receipt": record["receipt"],
+            "confirmed_at_ms": confirmed_at_ms,
+            "control": record["control"],
+        },
+    });
+    save_private(
+        &directory.join(DELIVERY_FILE),
+        delivery.to_string().as_bytes(),
+    );
+    delivery
+}
+
+/// Withdrawal events with the reason for the end of a retry.
+fn withdrawal_events(capture: &openshell_ocsf::test_support::OcsfCapture) -> Vec<String> {
+    capture
+        .json_events()
+        .iter()
+        .filter_map(|event| {
+            let state = event["state"]
+                .as_str()
+                .filter(|state| state.contains("withdrawal"))?;
+            let reason = event["unmapped"]["reason"].as_str();
+            Some(reason.map_or_else(|| state.to_owned(), |reason| format!("{state}: {reason}")))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn tether_final_reply_is_repeated_for_a_day_at_most() {
+    let capture = openshell_ocsf::test_support::OcsfCapture::default();
+    let _capture = capture.install();
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    let confirmed_at_ms = now_ms().unwrap() - DAY_MS + 2_000;
+    save_unproven_delivery(directory.path(), &laptop.grant, confirmed_at_ms);
+    let worker = Worker::start(directory.path()).await;
+
+    // The gateway still dials, and its status names the end of the retry.
+    drop(bounded(laptop.listener.accept()).await.unwrap());
+    let retrying = status(directory.path()).await.status.unwrap();
+    assert_eq!(retrying.state, Phase::Revoked);
+    assert_eq!(retrying.expires_at, Some(confirmed_at_ms + DAY_MS));
+
+    bounded(async {
+        while directory.path().join(DELIVERY_FILE).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(now_ms().unwrap() >= confirmed_at_ms + DAY_MS);
+    while tokio::time::timeout(Duration::from_millis(100), laptop.listener.accept())
+        .await
+        .is_ok()
+    {}
+    // Another start does not begin again.
+    worker.stop().await;
+    let worker = Worker::start(directory.path()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), laptop.listener.accept())
+            .await
+            .is_err()
+    );
+    let ended = status(directory.path()).await.status.unwrap();
+    assert_eq!(ended.state, Phase::Revoked);
+    assert_eq!(ended.expires_at, None);
+    worker.stop().await;
+    assert_eq!(
+        withdrawal_events(&capture),
+        [
+            "tether_withdrawal_reply_retry_started",
+            "tether_withdrawal_reply_retry_ended: time_limit",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn tether_unusable_delivery_file_is_ignored() {
+    let laptop = Laptop::new().await;
+    let now = now_ms().unwrap();
+    for case in [
+        "missing",
+        "corrupt",
+        "shared",
+        "directory",
+        "foreign",
+        "newer",
+    ] {
+        let directory = owner_tempdir();
+        let path = directory.path().join(DELIVERY_FILE);
+        let mut delivery = save_unproven_delivery(directory.path(), &laptop.grant, now);
+        match case {
+            "missing" => std::fs::remove_file(&path).unwrap(),
+            "corrupt" => save_private(&path, b"{"),
+            "shared" => {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            "directory" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            "foreign" => {
+                delivery["delivery"]["pairing_id"] =
+                    serde_json::to_value(PairId([0xee; 16])).unwrap();
+                save_private(&path, delivery.to_string().as_bytes());
+            }
+            _ => {
+                delivery["version"] = 2.into();
+                save_private(&path, delivery.to_string().as_bytes());
+            }
+        }
+        let worker = Worker::start(directory.path()).await;
+        assert_eq!(
+            status(directory.path()).await.status.unwrap().state,
+            Phase::Revoked,
+            "{case}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), laptop.listener.accept())
+                .await
+                .is_err(),
+            "{case}"
+        );
+        worker.stop().await;
+        // Key material that nothing can use does not stay behind.
+        assert!(case == "directory" || !path.exists(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn tether_older_confirmed_record_is_moved() {
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    // The previous build kept the control state in a confirmed record.
+    commit_grant(directory.path(), &laptop.grant);
+    revoke_stopped(
+        &mut Store::open(directory.path()).unwrap(),
+        frame(Operation::Revoke),
+    )
+    .unwrap();
+    let mut state = saved_json(directory.path(), "state.json");
+    state["record"]["status"] = "confirmed".into();
+    save_private(
+        &directory.path().join("state.json"),
+        state.to_string().as_bytes(),
+    );
+
+    let worker = Worker::start(directory.path()).await;
+    // It still finishes the exchange, from the new place.
+    let peer = laptop.session().await;
+    assert!(saved_json(directory.path(), "state.json")["record"]["control"].is_null());
+    let revoke = Frame {
+        receipt: status_receipt(&state),
+        ..laptop_revoke(&laptop.grant)
+    };
+    let notice = bounded(peer.control(revoke.clone())).await.unwrap();
+    assert_eq!(notice.operation, Operation::RevokeAcknowledged);
+    let proof = Frame {
+        operation: Operation::RevokeAcknowledged,
+        ..notice
+    };
+    let reply = bounded(peer.control(proof)).await.unwrap();
+    assert_eq!(reply.receipt, revoke.receipt);
+    bounded(peer.closed()).await;
+    peer.shutdown().await;
+    bounded(async {
+        while directory.path().join(DELIVERY_FILE).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    worker.stop().await;
+}
+
+/// The receipt in the JSON form of a saved revocation.
+fn status_receipt(state: &serde_json::Value) -> Option<[u8; 32]> {
+    use base64::Engine as _;
+
+    base64::engine::general_purpose::STANDARD
+        .decode(state["record"]["receipt"].as_str()?)
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+#[tokio::test]
+async fn tether_late_save_still_reaches_the_audit_log() {
+    if rustix::process::geteuid().is_root() {
+        // Directory permissions do not bind root, so the save cannot fail.
+        return;
+    }
+    let capture = openshell_ocsf::test_support::OcsfCapture::default();
+    let _capture = capture.install();
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let worker = Worker::start(directory.path()).await;
+    let mode = |mode| {
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let revoked = || {
+        capture
+            .json_events()
+            .iter()
+            .filter(|event| event["state"] == "tether_revoked")
+            .count()
+    };
+
+    // The decision takes effect at once but cannot be saved yet.
+    let mut owner = tokio::net::UnixStream::connect(directory.path().join("control.sock"))
+        .await
+        .unwrap();
+    mode(0o500);
+    openshell_tether::wire::write_frame(&mut owner, &frame(Operation::Revoke))
+        .await
+        .unwrap();
+    let reply = bounded(openshell_tether::wire::read_frame(&mut owner))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.operation, Operation::Error);
+    assert_eq!(revoked(), 0);
+    mode(0o700);
+    wait_for_state(directory.path(), Phase::RevocationPending).await;
+    bounded(async {
+        while revoked() == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    worker.stop().await;
+    assert_eq!(revoked(), 1);
 }
 
 #[tokio::test]

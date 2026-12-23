@@ -17,13 +17,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 use crate::state::{
-    EnrollmentAttempt, Record, RevocationRecord, STATE_VERSION, StateError, validate_transition,
+    EnrollmentAttempt, Record, RevocationRecord, STATE_VERSION, StateError, WithdrawalDelivery,
+    validate_transition,
 };
 use crate::wire::Generation;
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const STATE_FILE: &str = "state.json";
 const ATTEMPT_FILE: &str = "enrollment-attempt.json";
+const DELIVERY_FILE: &str = "withdrawal-delivery.json";
 const LOCK_FILE: &str = ".lock";
 const TEMPORARY_PREFIX: &str = ".state.json.";
 const TEMPORARY_SUFFIX: &str = ".tmp";
@@ -63,6 +65,12 @@ struct StoredRecord {
 struct StoredAttempt {
     version: u8,
     attempt: EnrollmentAttempt,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDelivery {
+    version: u8,
+    delivery: WithdrawalDelivery,
 }
 
 pub struct Store {
@@ -148,9 +156,12 @@ impl Store {
         if self.pending_withdrawal.is_some() {
             return Err(StoreError::Conflict);
         }
-        #[allow(clippy::needless_pass_by_ref_mut)]
         let (generation, bytes) = self.prepare_commit(expected, next)?;
         self.write_stored(&bytes)?;
+        if matches!(next, Record::Grant(_)) {
+            // A leftover file belongs to no saved withdrawal and is ignored.
+            let _ = self.clear_delivery();
+        }
         Ok(generation)
     }
 
@@ -181,7 +192,39 @@ impl Store {
 
     /// Remove the saved attempt once a grant holds its identity.
     pub fn clear_attempt(&mut self) -> Result<()> {
-        match std::fs::remove_file(self.directory.join(ATTEMPT_FILE)) {
+        self.remove(ATTEMPT_FILE)
+    }
+
+    /// The saved means to repeat the final reply of a gateway withdrawal.
+    ///
+    /// The withdrawal is complete without it, so a file that cannot be used
+    /// counts as missing.
+    #[must_use]
+    pub fn delivery(&self) -> Option<WithdrawalDelivery> {
+        let bytes = read_private_file(&self.directory.join(DELIVERY_FILE)).ok()??;
+        let stored = serde_json::from_slice::<StoredDelivery>(&bytes).ok()?;
+        (stored.version == STATE_VERSION && stored.delivery.validate().is_ok())
+            .then_some(stored.delivery)
+    }
+
+    /// Durably save `delivery`, replacing an earlier one.
+    pub fn save_delivery(&mut self, delivery: &WithdrawalDelivery) -> Result<()> {
+        delivery.validate()?;
+        let bytes = serde_json::to_vec(&StoredDelivery {
+            version: STATE_VERSION,
+            delivery: delivery.clone(),
+        })
+        .map_err(|_| StoreError::MalformedState)?;
+        self.write_file(&self.directory.join(DELIVERY_FILE), &bytes)
+    }
+
+    /// Remove the saved delivery, usable or not.
+    pub fn clear_delivery(&mut self) -> Result<()> {
+        self.remove(DELIVERY_FILE)
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        match std::fs::remove_file(self.directory.join(name)) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }
@@ -579,6 +622,25 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(line).unwrap()
             );
         }
+    }
+
+    /// The same holds for the file that repeats a final withdrawal reply.
+    #[test]
+    fn tether_saved_delivery_stays_readable() {
+        let saved = include_str!("../testdata/withdrawal-delivery-v1.json");
+        let directory = owner_tempdir();
+        let path = directory.path().join(DELIVERY_FILE);
+        std::fs::write(&path, saved).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let delivery = store.delivery().unwrap();
+        store.save_delivery(&delivery).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(saved).unwrap()
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

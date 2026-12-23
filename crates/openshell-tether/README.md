@@ -17,7 +17,8 @@ bounded HTTP/2 streams. Public gateway RPCs stay on the existing gRPC API.
 - Transport leaves are pinned by digest and stay valid for the longest
   dedicated credential lifetime plus one day, so a pairing never renews them.
 - A withdrawal keeps the transport needed to inform the peer until the peer
-  confirms. The record exposes the withdrawn credential's expiry, after which
+  confirms. After that, the gateway keeps it in `withdrawal-delivery.json` for up
+  to 24 hours, to repeat a final reply that may be lost. The record exposes the withdrawn credential's expiry, after which
   the owner may drop that obligation, and a new gateway approval replaces it.
   The laptop drops it at that expiry, since the gateway never dials an expired
   pairing. A grant that the gateway never committed, a laptop enrollment that

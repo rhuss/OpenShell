@@ -145,23 +145,10 @@ impl Record {
                         return Err(StateError::InvalidRecord);
                     }
                     (_, None) => {}
-                    (_, Some(control)) => {
-                        nonempty_digest(&control.peer_leaf_digest)?;
-                        nonempty_digest(&control.commit_receipt)?;
-                        nonempty_bytes(&control.peer_ca)?;
-                        nonempty_identity(&control.identity)?;
-                        positive_time(control.credential_expires_at_ms)?;
-                        let endpoint_matches = matches!(
-                            (&control.endpoint, record.side),
-                            (RevocationEndpoint::Dial(_), Side::Gateway)
-                                | (RevocationEndpoint::Listen { .. }, Side::Laptop)
-                        );
-                        // Either side may keep its identity after confirmation
-                        // to finish the delivery exchange.
-                        if !endpoint_matches {
-                            return Err(StateError::InvalidRecord);
-                        }
-                    }
+                    // The laptop keeps its identity after confirmation to
+                    // finish the delivery exchange. A gateway record may still
+                    // hold one that belongs in a [`WithdrawalDelivery`].
+                    (_, Some(control)) => control.validate(record.side)?,
                 }
             }
         }
@@ -363,10 +350,11 @@ pub struct ListenerStateRecord {
 
 /// Terminal withdrawal of a pairing.
 ///
-/// `status` is `Pending` until the peer confirms the decision. After that,
-/// `control` remains only to finish the delivery exchange: on the laptop until
-/// the gateway answers its delivery receipt, and on the gateway until that
-/// answer has reached the laptop.
+/// `status` is `Pending` until the peer confirms the decision. After that, the
+/// laptop keeps `control` to finish the delivery exchange until the gateway
+/// answers its delivery receipt. The gateway moves its `control` to a
+/// [`WithdrawalDelivery`], because older builds refuse a confirmed gateway
+/// record that still has one.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RevocationRecord {
     pub pairing_id: PairId,
@@ -400,6 +388,68 @@ pub struct RevocationControl {
     /// Expiry of the withdrawn dedicated credential. Past it the peer can no
     /// longer use the pairing, so the delivery obligation may be dropped.
     pub credential_expires_at_ms: i64,
+}
+
+impl RevocationControl {
+    fn validate(&self, side: Side) -> Result<(), StateError> {
+        nonempty_digest(&self.peer_leaf_digest)?;
+        nonempty_digest(&self.commit_receipt)?;
+        nonempty_bytes(&self.peer_ca)?;
+        nonempty_identity(&self.identity)?;
+        positive_time(self.credential_expires_at_ms)?;
+        match (&self.endpoint, side) {
+            (RevocationEndpoint::Dial(_), Side::Gateway)
+            | (RevocationEndpoint::Listen { .. }, Side::Laptop) => Ok(()),
+            _ => Err(StateError::InvalidRecord),
+        }
+    }
+}
+
+/// How long the gateway repeats its final withdrawal reply after the laptop
+/// confirmed the withdrawal.
+const REPLY_RETRY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What the gateway needs to repeat its final reply to a laptop that confirmed
+/// a withdrawal.
+///
+/// It is kept apart from the confirmed [`RevocationRecord`] and means nothing
+/// without it.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WithdrawalDelivery {
+    pub pairing_id: PairId,
+    #[serde(with = "fixed")]
+    pub enrollment_id: Digest,
+    #[serde(with = "fixed")]
+    pub receipt: Digest,
+    /// When the gateway saved the laptop's confirmation.
+    pub confirmed_at_ms: i64,
+    pub control: RevocationControl,
+}
+
+impl WithdrawalDelivery {
+    pub fn validate(&self) -> Result<(), StateError> {
+        nonempty_digest(&self.enrollment_id)?;
+        nonempty_digest(&self.receipt)?;
+        positive_time(self.confirmed_at_ms)?;
+        self.control.validate(Side::Gateway)
+    }
+
+    /// Whether this belongs to the withdrawal in `revoked`.
+    #[must_use]
+    pub fn belongs_to(&self, revoked: &RevocationRecord) -> bool {
+        revoked.side == Side::Gateway
+            && self.pairing_id == revoked.pairing_id
+            && self.enrollment_id == revoked.enrollment_id
+            && self.receipt == revoked.receipt
+    }
+
+    /// When the gateway stops repeating the reply.
+    #[must_use]
+    pub fn ends_at_ms(&self) -> i64 {
+        self.confirmed_at_ms
+            .saturating_add(REPLY_RETRY_MS)
+            .min(self.control.credential_expires_at_ms)
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
