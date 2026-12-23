@@ -111,6 +111,20 @@ If the gateway reports a verification failure, check the selected address
 against the approved laptop. A connected tether with failed user authentication
 points to the client's credentials or the gateway's current trust.
 
+macOS can block a program's access to the local network. A gateway on a Mac then
+reports the failure `connect` in `openshell tether status`, although other tools
+such as `nc` reach the laptop's port. Check the entry for the gateway in System
+Settings under **Privacy & Security > Local Network**, and look for blocked
+connections in the system log:
+
+```shell
+log show --last 5m --info --predicate 'eventMessage CONTAINS "local network blocked"'
+```
+
+One observed case is a gateway program without a bundle ID whose launching
+process had exited. Other causes are possible. Running the gateway from launchd
+as its own service avoids a dependence on the terminal that started it.
+
 Run `openshell tether revoke --state-dir DIR` as the service owner on either
 host to withdraw the pairing, even if the laptop profile has been removed.
 Gateway-side revocation immediately withdraws the dedicated credential. The
