@@ -166,7 +166,7 @@ impl Worker {
         let mut state = test_server_state().await;
         Arc::get_mut(&mut state).unwrap().config.tether_state_dir = Some(path.to_path_buf());
         let (shutdown, rx) = watch::channel(false);
-        let task = spawn_gateway(&state, rx).unwrap().unwrap();
+        let task = spawn_gateway(&state, rx).await.unwrap().unwrap();
         wait_for_owner(path).await;
         Self { shutdown, task }
     }
@@ -302,7 +302,7 @@ async fn tether_opt_in() {
     commit_grant(directory.path(), &laptop.grant);
     let state = test_server_state().await;
     let (_shutdown, shutdown_rx) = watch::channel(false);
-    assert!(spawn_gateway(&state, shutdown_rx).unwrap().is_none());
+    assert!(spawn_gateway(&state, shutdown_rx).await.unwrap().is_none());
 
     assert!(!directory.path().join("control.sock").exists());
     assert!(
@@ -323,13 +323,43 @@ async fn tether_control_socket_failure_stops_startup() {
     Arc::get_mut(&mut state).unwrap().config.tether_state_dir =
         Some(directory.path().to_path_buf());
     let (_shutdown, rx) = watch::channel(false);
-    let Err(error) = spawn_gateway(&state, rx) else {
+    let Err(error) = spawn_gateway(&state, rx).await else {
         panic!("the gateway started without its tether control socket");
     };
     assert!(error.to_string().contains("control"), "{error}");
     assert_eq!(std::fs::read_to_string(&socket).unwrap(), "not a socket");
     // The failed start releases the state directory.
     Store::open(directory.path()).unwrap();
+}
+
+#[tokio::test]
+async fn tether_start_waits_for_a_brief_lock() {
+    let directory = owner_tempdir();
+    let mut state = test_server_state().await;
+    Arc::get_mut(&mut state).unwrap().config.tether_state_dir =
+        Some(directory.path().to_path_buf());
+    // A status command holds the directory of a stopped gateway for a moment.
+    let inspection = Store::open(directory.path()).unwrap();
+    let released = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(inspection);
+    });
+    let (shutdown, rx) = watch::channel(false);
+    let worker = spawn_gateway(&state, rx)
+        .await
+        .expect("a status command kept the gateway from starting")
+        .unwrap();
+    released.await.unwrap();
+    shutdown.send(true).unwrap();
+    bounded(worker).await.unwrap();
+
+    // Another owner that stays is still an error.
+    let _owner = Store::open(directory.path()).unwrap();
+    let (_shutdown, rx) = watch::channel(false);
+    let Err(error) = bounded(spawn_gateway(&state, rx)).await else {
+        panic!("two owners share a state directory");
+    };
+    assert!(error.to_string().contains("already locked"), "{error}");
 }
 
 #[tokio::test]
@@ -359,7 +389,7 @@ async fn tether_route_change() {
         .unwrap();
     local.health(HealthRequest {}).await.unwrap();
 
-    let worker = spawn_gateway(&state, shutdown_rx).unwrap().unwrap();
+    let worker = spawn_gateway(&state, shutdown_rx).await.unwrap().unwrap();
     let peer = laptop.session().await;
     bounded(peer.control(laptop.published())).await.unwrap();
 
@@ -550,7 +580,7 @@ async fn tether_owner_socket_waits_in_non_dialable_states() {
         Arc::get_mut(&mut state).unwrap().config.tether_state_dir =
             Some(directory.path().to_path_buf());
         let (shutdown, rx) = watch::channel(false);
-        let worker = spawn_gateway(&state, rx).unwrap().unwrap();
+        let worker = spawn_gateway(&state, rx).await.unwrap().unwrap();
         let expected = match expected {
             Phase::Inviting | Phase::Issued => Phase::Incomplete,
             state => state,
@@ -634,7 +664,7 @@ impl ApprovalGateway {
         Arc::get_mut(&mut state).unwrap().config = config;
         state.tls_acceptor.store(Some(Arc::new(acceptor)));
         let (shutdown, rx) = watch::channel(false);
-        let task = spawn_gateway(&state, rx).unwrap().unwrap();
+        let task = spawn_gateway(&state, rx).await.unwrap().unwrap();
         wait_for_owner(directory.path()).await;
         Self {
             directory,
@@ -869,6 +899,19 @@ async fn tether_approval_dispatch() {
             .await
             .unwrap()
     };
+    // Every program on the laptop reconnects at once after a wake-up. All
+    // streams are open before the first handshake starts, and all succeed.
+    let mut streams = Vec::new();
+    for _ in 0..12 {
+        streams.push(bounded(peer.client()).await.unwrap());
+    }
+    let mut burst = Vec::new();
+    for stream in streams {
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        let client = bounded(connector.connect(name, stream)).await;
+        burst.push(client.expect("an authorized client was dropped"));
+    }
+    drop(burst);
     // Both clients complete their independent inner handshakes while the
     // other is still open. Closing the peer must release both drain leases.
     let clients = bounded(async { tokio::join!(connect_client(), connect_client()) }).await;

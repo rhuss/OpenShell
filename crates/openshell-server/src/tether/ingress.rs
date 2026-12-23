@@ -28,9 +28,12 @@ use tokio::time::Instant;
 /// requests of one session.
 const EVIDENCE_REUSE: Duration = Duration::from_secs(1);
 
-/// Client streams of one session that may be inside the inner TLS handshake
-/// at once.
-pub(super) const MAX_PENDING_HANDSHAKES: usize = 8;
+/// Client slots of a session that streams without a finished inner TLS
+/// handshake cannot hold against newer streams.
+pub(super) const RESERVED_CLIENT_SLOTS: usize = 8;
+
+/// Unfinished handshakes that are never dropped for a newer stream.
+const KEPT_HANDSHAKES: usize = 8;
 
 /// How long a stream stays open after its handshake failed, so that the TLS
 /// alert reaches a client that does not close the connection itself.
@@ -40,9 +43,11 @@ const FAILED_HANDSHAKE_LINGER: Duration = Duration::from_secs(1);
 /// handshake.
 ///
 /// Any local process on the laptop can open a stream without a credential.
-/// A stream beyond [`MAX_PENDING_HANDSHAKES`] therefore drops the oldest one
-/// here, so that such streams cannot use up the slots of the session. A
-/// stream leaves this list for good once its client is authenticated.
+/// When fewer than [`RESERVED_CLIENT_SLOTS`] slots of the session are free, a new
+/// stream therefore drops the oldest one here, unless there are no more than
+/// [`KEPT_HANDSHAKES`]. While enough slots are free, nothing is dropped, so that
+/// many authorized clients can connect at once. A stream leaves this list for
+/// good once its client is authenticated.
 #[derive(Default)]
 pub(super) struct PendingHandshakes(Mutex<HandshakeQueue>);
 
@@ -54,10 +59,11 @@ struct HandshakeQueue {
 }
 
 impl PendingHandshakes {
-    /// Add a new stream. Also returns whether the oldest one had to go.
-    pub(super) fn admit(self: &Arc<Self>) -> (PendingHandshake, bool) {
+    /// Add a new stream, which already holds one of the client slots and leaves
+    /// `free_slots`. Also returns whether the oldest stream had to go.
+    pub(super) fn admit(self: &Arc<Self>, free_slots: usize) -> (PendingHandshake, bool) {
         let mut queue = self.0.lock().unwrap();
-        let dropped = queue.waiting.len() >= MAX_PENDING_HANDSHAKES;
+        let dropped = queue.waiting.len() >= KEPT_HANDSHAKES && free_slots < RESERVED_CLIENT_SLOTS;
         if dropped {
             queue.waiting.pop_front();
         }
@@ -556,35 +562,37 @@ pub(super) mod tests {
                 .await
                 .is_ok()
         };
+        let waiting_count = |pending: &PendingHandshakes| pending.0.lock().unwrap().waiting.len();
         let pending = Arc::new(PendingHandshakes::default());
-        let mut waiting: Vec<_> = (0..MAX_PENDING_HANDSHAKES)
-            .map(|_| {
-                let (handshake, dropped) = pending.admit();
+
+        // Nothing is dropped while the reserve is free.
+        let mut waiting: Vec<_> = (0..24)
+            .map(|used| {
+                let (handshake, dropped) = pending.admit(31 - used);
                 assert!(!dropped);
                 handshake
             })
             .collect();
-
-        // A finished handshake makes room and is out of reach for later ones.
-        drop(waiting.remove(3));
-        let (ninth, dropped) = pending.admit();
-        assert!(!dropped);
-        waiting.push(ninth);
-
-        // The next one takes the place of the oldest, and only of that.
-        let (tenth, dropped) = pending.admit();
+        // A finished handshake is out of reach for later ones.
+        drop(waiting.remove(0));
+        // The next stream touches the reserve, and the oldest one goes.
+        let (newest, dropped) = pending.admit(RESERVED_CLIENT_SLOTS - 1);
         assert!(dropped);
-        waiting.push(tenth);
+        waiting.push(newest);
         assert!(superseded(&mut waiting[0]).await);
         for handshake in &mut waiting[1..] {
             assert!(!superseded(handshake).await);
         }
-        assert_eq!(
-            pending.0.lock().unwrap().waiting.len(),
-            MAX_PENDING_HANDSHAKES
-        );
-        drop(waiting);
-        assert!(pending.0.lock().unwrap().waiting.is_empty());
+
+        // Finished clients may use the reserve, and a few new ones as well.
+        waiting.truncate(KEPT_HANDSHAKES);
+        assert_eq!(waiting_count(&pending), KEPT_HANDSHAKES - 1);
+        let (eighth, dropped) = pending.admit(0);
+        assert!(!dropped);
+        let (_ninth, dropped) = pending.admit(0);
+        assert!(dropped);
+        drop((waiting, eighth));
+        assert_eq!(waiting_count(&pending), 1);
     }
 
     #[test]
