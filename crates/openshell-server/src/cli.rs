@@ -172,6 +172,13 @@ struct RunArgs {
     #[arg(long, env = "OPENSHELL_TLS_CLIENT_CA")]
     tls_client_ca: Option<PathBuf>,
 
+    /// Absolute owner-only directory for outbound gateway tether state.
+    ///
+    /// Absence disables tethering. The directory must be provisioned with
+    /// mode 0700 and owned by the gateway service account.
+    #[arg(long, env = "OPENSHELL_TETHER_STATE_DIR")]
+    tether_state_dir: Option<PathBuf>,
+
     /// Database URL for persistence.
     ///
     /// When unset, the gateway stores state under the `XDG` state
@@ -681,6 +688,7 @@ fn assemble_server_config(
         .with_name(name)
         .with_bind_address(bind)
         .with_log_level(&args.log_level);
+    config.tether_state_dir.clone_from(&args.tether_state_dir);
     if let Some(auth) = file.as_ref().and_then(|f| f.openshell.gateway.auth.clone()) {
         config.auth = auth;
     }
@@ -958,6 +966,8 @@ fn assemble_server_config(
 
     // Reject invalid broker before startup; gateway state parses it later.
     crate::spiffe_broker::validate_config(&config).map_err(|error| miette::miette!("{error}"))?;
+    openshell_core::validate_tether_state_dir(config.tether_state_dir.as_deref())
+        .map_err(|error| miette::miette!("{error}"))?;
 
     Ok(config)
 }
@@ -1548,6 +1558,8 @@ fn validate_preflight_semantics(
     file: &ConfigFile,
 ) -> Result<()> {
     let gateway = &file.openshell.gateway;
+    openshell_core::validate_tether_state_dir(args.tether_state_dir.as_deref())
+        .map_err(|error| miette::miette!("{error}"))?;
     validate_grpc_rate_limit_args(
         args.grpc_rate_limit_requests,
         args.grpc_rate_limit_window_seconds,
@@ -2002,6 +2014,12 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "disable_tls")
     {
         args.disable_tls = disabled;
+    }
+    if let Some(tether) = &file.tether
+        && args.tether_state_dir.is_none()
+        && arg_defaulted(matches, "tether_state_dir")
+    {
+        args.tether_state_dir = Some(tether.state_dir.clone());
     }
     // TLS gateway listener fields
     if let Some(tls) = &file.tls {
@@ -3436,6 +3454,96 @@ mod tests {
                     !state_home.exists(),
                     "preflight must not create runtime state"
                 );
+            });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tether_preflight() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        fn state_dir(parent: &std::path::Path, name: &str, mode: u32) -> std::path::PathBuf {
+            let path = parent.join(name);
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(mode).create(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let valid = state_dir(parent.path(), "valid", 0o700);
+        let invalid = state_dir(parent.path(), "invalid", 0o755);
+        let config = parent.path().join("gateway.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[openshell]\nversion = 2\n\n[openshell.gateway.tether]\nstate_dir = '{}'\n",
+                invalid.display()
+            ),
+        )
+        .unwrap();
+
+        Environment::new()
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_TETHER_STATE_DIR")
+            .remove("OPENSHELL_DRIVERS")
+            .run(|| {
+                let (run, matches) = parse_with_args(&["openshell-gateway"]);
+                super::run_config_preflight(
+                    super::ConfigPreflightArgs {
+                        path: Some(config.clone()),
+                        ..Default::default()
+                    },
+                    run,
+                    &matches,
+                )
+                .expect_err("permissive TOML state directory must fail preflight");
+                assert!(
+                    std::fs::read_dir(&invalid).unwrap().next().is_none(),
+                    "preflight must not create tether state"
+                );
+            });
+
+        Environment::new()
+            .set("OPENSHELL_TETHER_STATE_DIR", valid.to_str().unwrap())
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_DRIVERS")
+            .run(|| {
+                let (run, matches) = parse_with_args(&["openshell-gateway"]);
+                super::run_config_preflight(
+                    super::ConfigPreflightArgs {
+                        path: Some(config.clone()),
+                        ..Default::default()
+                    },
+                    run,
+                    &matches,
+                )
+                .expect("environment must override the TOML state directory");
+                assert!(
+                    std::fs::read_dir(&valid).unwrap().next().is_none(),
+                    "preflight must not reserve a socket or write tether state"
+                );
+            });
+
+        Environment::new()
+            .set("OPENSHELL_TETHER_STATE_DIR", invalid.to_str().unwrap())
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_DRIVERS")
+            .run(|| {
+                let (run, matches) = parse_with_args(&[
+                    "openshell-gateway",
+                    "--tether-state-dir",
+                    valid.to_str().unwrap(),
+                ]);
+                super::run_config_preflight(
+                    super::ConfigPreflightArgs {
+                        path: Some(config),
+                        ..Default::default()
+                    },
+                    run,
+                    &matches,
+                )
+                .expect("CLI must override the environment state directory");
             });
     }
 

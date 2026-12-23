@@ -55,6 +55,28 @@ openshell gateway add http://127.0.0.1:8080 --local --name local
 
 Use an `http://` endpoint only for trusted local port-forwarding or a protected private path. For a gateway behind an authenticated reverse proxy, register its HTTPS endpoint with `openshell gateway add https://gateway.example.com`.
 
+For an outbound mTLS tether, check `openshell tether --help` on the installed
+CLI. The laptop user runs `tether invite`, and the gateway service owner
+reviews and confirms `tether approve` on the gateway host. Confirm only if the
+laptop fingerprint that `tether approve` shows matches the SHA-256 fingerprint
+that `tether invite` printed on the laptop. Enrollment creates
+the named laptop profile. Use `openshell -g NAME whoami` to verify access.
+Use `tether listen --state-dir DIR` to restart the saved listener. On the
+gateway host, use `tether addresses --state-dir DIR --address HOST:PORT` to
+replace its destinations. Repeat `--address` to set the dial order. Run
+`tether revoke --state-dir DIR` as the owner of either saved pairing directory.
+Exit code 3 means that local access is closed but the gateway may still hold
+the pairing. If the laptop reports pending confirmation, leave its listener
+available for the gateway to reconnect and retry the command to check
+completion. If the gateway may have committed an unfinished enrollment, the
+gateway service owner must revoke on the gateway host.
+Use `tether status --state-dir DIR -o json` as the service owner on either
+host to inspect the local pairing and connection. Use `openshell -g NAME status`
+as the laptop user to check gateway authentication.
+Resume an interrupted enrollment with `tether invite --resume --state-dir DIR`
+as the original laptop user. Removing the profile with `gateway remove`
+leaves the pairing active until a service owner revokes it.
+
 ### Step 2: Verify the gateway
 
 ```bash

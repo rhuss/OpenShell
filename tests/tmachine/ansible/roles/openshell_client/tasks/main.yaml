@@ -2,13 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
+- name: Look for the gateway-tether fixture
+  ansible.builtin.stat:
+    path: /etc/openshell-test/gateway-overrides.d/gateway-tether.toml
+  register: openshell_client_tether_fixture
+
 - name: Register OpenShell gateway for test client
   ansible.builtin.command:
     argv:
       - openshell
       - gateway
       - add
-      - "{{ openshell_client_gateway_endpoint | default('http://127.0.0.1:17670') }}"
+      - "{{ openshell_client_gateway_endpoint | default(('https' if openshell_client_tether_fixture.stat.exists else 'http') ~ '://127.0.0.1:17670') }}"
       - --local
       - --name
       - "{{ openshell_client_gateway_name | default('openshell') }}"
+  # The tether fixture turns on mTLS. Import the client bundle that the
+  # openshell_gateway role generated, since no package provisioned one.
+  environment: "{{ {'OPENSHELL_LOCAL_TLS_DIR': '/var/lib/openshell/pki'} if openshell_client_tether_fixture.stat.exists else {} }}"

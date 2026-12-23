@@ -6,3 +6,5 @@ pub mod gateway;
 pub mod provider;
 pub mod provider_readiness;
 pub mod secret;
+#[cfg(unix)]
+pub mod tether;
