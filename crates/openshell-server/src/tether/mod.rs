@@ -17,13 +17,13 @@ use openshell_tether::diagnostics::{FailureLog, utc_now_ms, wait_until_ms};
 use openshell_tether::enrollment::read_invitation;
 use openshell_tether::retry::{AttemptOutcome, Retry};
 use openshell_tether::revocation::{
-    abandon_delivery, confirm, observed_record, record_confirmation, settle_confirmation,
-    withdraw_with_receipt,
+    ReplyRetryEnd, abandon_delivery, confirm, end_reply_retry, observed_record,
+    record_confirmation, settle_confirmation, withdraw_with_receipt,
 };
 use openshell_tether::routes::Routes;
 use openshell_tether::session::{ClientStream, Session, Sessions, StreamPath};
 use openshell_tether::state::{
-    GrantRecord, Record, RevocationControl, RevocationEndpoint, RevocationRecord,
+    GrantRecord, REPLY_RETRY, Record, RevocationControl, RevocationEndpoint, RevocationRecord,
 };
 use openshell_tether::store::Store;
 use openshell_tether::transport::{
@@ -109,10 +109,25 @@ struct GatewayWorker {
     /// The pairing being withdrawn. It is published before the withdrawal is
     /// saved so that live streams stop at once.
     withdrawn: watch::Sender<Option<PairId>>,
-    /// A withdrawn grant and who withdrew it, until the withdrawal is saved
-    /// and in the audit log.
-    unaudited: std::sync::Mutex<Option<(GrantRecord, Side)>>,
+    unaudited: std::sync::Mutex<Unaudited>,
     diagnostics: GatewayDiagnostics,
+}
+
+/// Steps of a withdrawal that are decided, until they are saved and in the audit
+/// log.
+#[derive(Default)]
+struct Unaudited {
+    /// The withdrawn grant and who withdrew it.
+    revoked: Option<(GrantRecord, Side)>,
+    /// The pairing whose withdrawal the laptop confirmed.
+    confirmed: Option<PairId>,
+}
+
+/// The confirmed withdrawal whose final reply this process repeats.
+struct RepeatedReply {
+    pair: PairId,
+    receipt: openshell_tether::Digest,
+    since: Instant,
 }
 
 /// The connection schedule for one grant and route list, kept across its
@@ -167,14 +182,26 @@ impl GatewayWorker {
             store.read(),
             Ok(Some(Record::Revocation(revoked))) if revoked.pairing_id == grant.pairing_id
         ) {
-            *self.unaudited.lock().unwrap() = Some((grant.clone(), initiator));
+            self.unaudited.lock().unwrap().revoked = Some((grant.clone(), initiator));
         }
     }
 
-    /// Log a withdrawal once. Call this when it is saved.
+    /// Remember that the laptop confirmed the pending withdrawal of `pair` if
+    /// `store` holds that confirmation, saved or not.
+    fn note_confirmation(&self, store: &Store, pair: PairId) {
+        if matches!(
+            store.read(),
+            Ok(Some(Record::Revocation(revoked)))
+                if revoked.pairing_id == pair && revoked.status == RevocationStatus::Confirmed
+        ) {
+            self.unaudited.lock().unwrap().confirmed = Some(pair);
+        }
+    }
+
+    /// Log the steps of a withdrawal once each. Call this when they are saved.
     fn audit_withdrawal(&self) {
-        let noted = self.unaudited.lock().unwrap().take();
-        if let Some((grant, initiator)) = noted {
+        let noted = std::mem::take(&mut *self.unaudited.lock().unwrap());
+        if let Some((grant, initiator)) = noted.revoked {
             tether_event(
                 grant.pairing_id,
                 TetherEvent::Revoked {
@@ -182,6 +209,9 @@ impl GatewayWorker {
                     initiator,
                 },
             );
+        }
+        if let Some(pair) = noted.confirmed {
+            tether_event(pair, TetherEvent::WithdrawalConfirmed);
         }
     }
 
@@ -246,7 +276,7 @@ impl GatewayWorker {
                 ),
                 Operation::StatusRequest => {
                     let store = self.store.lock().await;
-                    match observed_record(&store) {
+                    match observed_record(&store, utc_now_ms().unwrap_or(i64::MAX)) {
                         Ok(record) => self.diagnostics.response(&request.frame, record.as_ref()),
                         Err(error) => control_error(
                             &request.frame,
@@ -486,8 +516,7 @@ impl GatewayWorker {
         let mut sessions = Sessions::default();
         let mut dialer: Option<Dialer> = None;
         let mut expired = None;
-        // The confirmed withdrawal whose final reply is being repeated.
-        let mut repeated: Option<(PairId, openshell_tether::Digest)> = None;
+        let mut repeated: Option<RepeatedReply> = None;
         // Failures are retried every second but logged less often.
         let mut state_failures = FailureLog::default();
         while !*shutdown.borrow() {
@@ -496,15 +525,16 @@ impl GatewayWorker {
                 let mut store = self.store.lock().await;
                 self.settled_record(&mut store)
             };
-            if let Some((pair, receipt)) = repeated
-                && let Ok(record) = &current
-                && !matches!(
-                    record,
-                    Some(Record::Revocation(revoked)) if revoked.receipt == receipt
-                )
+            if let Ok(record) = &current
+                && let Some(ended) = repeated.take_if(|reply| {
+                    !matches!(
+                        record,
+                        Some(Record::Revocation(revoked)) if revoked.receipt == reply.receipt
+                    )
+                })
             {
-                repeated = None;
-                tether_event(pair, TetherEvent::ReplyRetryEnded { reason: "replaced" });
+                let reason = "replaced";
+                tether_event(ended.pair, TetherEvent::ReplyRetryEnded { reason });
             }
             match current {
                 Ok(Some(Record::Grant(grant))) if is_dialable(&grant) => {
@@ -586,19 +616,25 @@ impl GatewayWorker {
     /// saved in its final form.
     fn settled_record(&self, store: &mut Store) -> Result<Option<Record>> {
         store.flush_withdrawal().map_err(store_error)?;
-        self.audit_withdrawal();
         let withdrawal = |error| Error::execution(format!("tether withdrawal failed: {error}"));
-        if let Some(now) = utc_now_ms()
-            && settle_confirmation(store, now).map_err(withdrawal)?
-            && let Some(pair) = store
-                .read()
-                .map_err(store_error)?
-                .as_ref()
-                .and_then(Record::pairing_id)
-        {
-            tether_event(pair, TetherEvent::WithdrawalConfirmed);
+        let now_ms = utc_now_ms();
+        if let Some(now_ms) = now_ms {
+            let pending = match store.read().map_err(store_error)? {
+                Some(Record::Revocation(revoked))
+                    if revoked.status == RevocationStatus::Pending =>
+                {
+                    Some(revoked.pairing_id)
+                }
+                _ => None,
+            };
+            let settled = settle_confirmation(store, now_ms);
+            if let Some(pair) = pending {
+                self.note_confirmation(store, pair);
+            }
+            settled.map_err(withdrawal)?;
         }
-        observed_record(store).map_err(withdrawal)
+        self.audit_withdrawal();
+        observed_record(store, now_ms.unwrap_or(i64::MAX)).map_err(withdrawal)
     }
 
     // Address replacement or shutdown cancels the pending delay and any
@@ -823,12 +859,13 @@ impl GatewayWorker {
     /// withdrawn credential expires, because until then an offline laptop must
     /// learn about it. A laptop that confirmed but never received the final
     /// reply still waits for it, so the gateway repeats the reply for a limited
-    /// time without reporting that as a failure. `repeated` names the
-    /// withdrawal for which the start of that is already logged.
+    /// time without reporting that as a failure. `repeated` survives the calls
+    /// for the same withdrawal. The start is logged once for it, and its timer
+    /// ends the retry however the clock is set.
     async fn deliver_withdrawal(
         &self,
         revoked: &RevocationRecord,
-        repeated: &mut Option<(PairId, openshell_tether::Digest)>,
+        repeated: &mut Option<RepeatedReply>,
         changes: &mut watch::Receiver<()>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
@@ -837,15 +874,33 @@ impl GatewayWorker {
         };
         let pair = revoked.pairing_id;
         let pending = revoked.status == RevocationStatus::Pending;
-        if !pending && repeated.replace((pair, revoked.receipt)) != Some((pair, revoked.receipt)) {
-            tether_event(
-                pair,
-                TetherEvent::ReplyRetryStarted {
-                    until_ms: control.credential_expires_at_ms,
-                },
-            );
-        }
-        let expiry = wait_until_ms(control.credential_expires_at_ms);
+        let limit = if pending {
+            None
+        } else {
+            let end = control.credential_expires_at_ms;
+            let reply = match repeated {
+                Some(reply) if reply.receipt == revoked.receipt => reply,
+                _ => {
+                    if utc_now_ms().is_none_or(|now| now < end) {
+                        tether_event(pair, TetherEvent::ReplyRetryStarted { until_ms: end });
+                    }
+                    repeated.insert(RepeatedReply {
+                        pair,
+                        receipt: revoked.receipt,
+                        since: Instant::now(),
+                    })
+                }
+            };
+            Some(reply.since + REPLY_RETRY)
+        };
+        // Whether the timer ended the wait and not the clock.
+        let expiry = async {
+            tokio::select! {
+                () = wait_until_ms(control.credential_expires_at_ms) => false,
+                () = tokio::time::sleep_until(limit.unwrap_or_else(Instant::now)),
+                    if limit.is_some() => true,
+            }
+        };
         tokio::pin!(expiry);
         let (target, routes) = match DeliveryTarget::new(control) {
             Ok(target) => target,
@@ -855,7 +910,7 @@ impl GatewayWorker {
                     biased;
                     () = wait_for_shutdown(shutdown) => return Ok(()),
                     _ = changes.changed() => return Ok(()),
-                    () = &mut expiry => return self.abandon_delivery(pair, repeated).await,
+                    timer = &mut expiry => return self.end_delivery(revoked, timer, repeated).await,
                 }
             }
         };
@@ -876,7 +931,7 @@ impl GatewayWorker {
                 biased;
                 () = wait_for_shutdown(shutdown) => return Ok(()),
                 _ = changes.changed() => return Ok(()),
-                () = &mut expiry => return self.abandon_delivery(pair, repeated).await,
+                timer = &mut expiry => return self.end_delivery(revoked, timer, repeated).await,
                 result = async {
                     tokio::time::sleep(delay).await;
                     self.deliver_to(revoked, control, &target, &address).await
@@ -893,7 +948,7 @@ impl GatewayWorker {
                 Err(error) => {
                     // The laptop's receipt may be saved before a later step
                     // of the exchange fails. Continue from the saved state.
-                    if saved_delivery(&*self.store.lock().await, pair).as_ref() != Some(revoked) {
+                    if !still_delivering(&*self.store.lock().await, revoked) {
                         return Ok(());
                     }
                     failed_address = Some(address);
@@ -903,32 +958,39 @@ impl GatewayWorker {
         }
     }
 
-    async fn abandon_delivery(
+    /// Give up a delivery whose time is over. `timer` says that this process
+    /// repeated the final reply for as long as it may.
+    async fn end_delivery(
         &self,
-        pair: PairId,
-        repeated: &mut Option<(PairId, openshell_tether::Digest)>,
+        revoked: &RevocationRecord,
+        timer: bool,
+        repeated: &mut Option<RepeatedReply>,
     ) -> Result<()> {
         let mut store = self.store.lock().await;
-        if let Some(saved) = saved_delivery(&store, pair) {
-            let credential_expired = store.delivery().is_some_and(|delivery| {
-                delivery.ends_at_ms() == delivery.control.credential_expires_at_ms
-            });
-            abandon_delivery(&mut store, pair).map_err(|error| {
-                Error::execution(format!(
-                    "failed to stop tether withdrawal delivery: {error}"
-                ))
-            })?;
-            if saved.status == RevocationStatus::Pending {
-                tether_event(pair, TetherEvent::DeliveryAbandoned);
-            } else {
-                *repeated = None;
-                let reason = if credential_expired {
-                    "credential_expired"
-                } else {
-                    "time_limit"
-                };
-                tether_event(pair, TetherEvent::ReplyRetryEnded { reason });
-            }
+        if !still_delivering(&store, revoked) {
+            return Ok(());
+        }
+        let pair = revoked.pairing_id;
+        let failed = |error| {
+            Error::execution(format!(
+                "failed to stop tether withdrawal delivery: {error}"
+            ))
+        };
+        if revoked.status == RevocationStatus::Pending {
+            abandon_delivery(&mut store, pair).map_err(failed)?;
+            tether_event(pair, TetherEvent::DeliveryAbandoned);
+            return Ok(());
+        }
+        // The clock may have been corrected since the wait began. The caller
+        // then starts another wait for the end that is left.
+        let now_ms = utc_now_ms().unwrap_or(i64::MAX);
+        if let Some(end) = end_reply_retry(&mut store, pair, now_ms, timer).map_err(failed)? {
+            *repeated = None;
+            let reason = match end {
+                ReplyRetryEnd::CredentialExpired => "credential_expired",
+                ReplyRetryEnd::TimeLimit => "time_limit",
+            };
+            tether_event(pair, TetherEvent::ReplyRetryEnded { reason });
         }
         Ok(())
     }
@@ -996,11 +1058,16 @@ impl GatewayWorker {
         // Save the laptop's proof of delivery before answering it.
         let rejected = |error| Error::execution(format!("tether receipt rejected: {error}"));
         let (mut stream, proof) = first_control(&mut session).await?;
-        let confirmed =
-            record_confirmation(&mut *self.store.lock().await, &proof).map_err(rejected)?;
-        if revoked.status == RevocationStatus::Pending {
-            tether_event(revoked.pairing_id, TetherEvent::WithdrawalConfirmed);
-        }
+        let confirmed = {
+            let mut store = self.store.lock().await;
+            let result = record_confirmation(&mut store, &proof);
+            if revoked.status == RevocationStatus::Pending {
+                self.note_confirmation(&store, revoked.pairing_id);
+            }
+            let confirmed = result.map_err(rejected)?;
+            self.audit_withdrawal();
+            confirmed
+        };
         write_frame(&mut stream, &confirmed.frame(Operation::RevokeAcknowledged)).await?;
         stream.shutdown().await.map_err(frame_io)?;
         // The laptop waits until it reads this reply. Keep the control identity
@@ -1201,17 +1268,16 @@ impl DeliveryTarget {
     }
 }
 
-/// The saved withdrawal of `pair` while its exchange with the laptop is
-/// unfinished.
-fn saved_delivery(store: &Store, pair: PairId) -> Option<RevocationRecord> {
-    match observed_record(store) {
-        Ok(Some(Record::Revocation(revoked)))
-            if revoked.pairing_id == pair && revoked.control.is_some() =>
-        {
-            Some(revoked)
-        }
-        _ => None,
-    }
+/// Whether `store` still holds the withdrawal `revoked` in the same step, with
+/// its exchange with the laptop unfinished.
+fn still_delivering(store: &Store, revoked: &RevocationRecord) -> bool {
+    matches!(
+        observed_record(store, utc_now_ms().unwrap_or(i64::MAX)),
+        Ok(Some(Record::Revocation(current)))
+            if current.control.is_some()
+                && current.receipt == revoked.receipt
+                && current.status == revoked.status
+    )
 }
 
 struct ActiveSession {

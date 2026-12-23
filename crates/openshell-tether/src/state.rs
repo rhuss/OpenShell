@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::Duration;
 use thiserror::Error;
 
 use crate::Digest;
@@ -407,7 +408,7 @@ impl RevocationControl {
 
 /// How long the gateway repeats its final withdrawal reply after the laptop
 /// confirmed the withdrawal.
-const REPLY_RETRY_MS: i64 = 24 * 60 * 60 * 1000;
+pub const REPLY_RETRY: Duration = Duration::from_hours(24);
 
 /// What the gateway needs to repeat its final reply to a laptop that confirmed
 /// a withdrawal.
@@ -443,11 +444,17 @@ impl WithdrawalDelivery {
             && self.receipt == revoked.receipt
     }
 
-    /// When the gateway stops repeating the reply.
+    /// When the gateway stops repeating the reply, seen from `now_ms`.
+    ///
+    /// A confirmation in the future means that the clock was ahead then or is
+    /// behind now. It counts as `now_ms` here, but the saved time stays, so the
+    /// end is right again once the clock is.
     #[must_use]
-    pub fn ends_at_ms(&self) -> i64 {
+    pub fn ends_at_ms(&self, now_ms: i64) -> i64 {
+        let limit = i64::try_from(REPLY_RETRY.as_millis()).unwrap_or(i64::MAX);
         self.confirmed_at_ms
-            .saturating_add(REPLY_RETRY_MS)
+            .min(now_ms)
+            .saturating_add(limit)
             .min(self.control.credential_expires_at_ms)
     }
 }

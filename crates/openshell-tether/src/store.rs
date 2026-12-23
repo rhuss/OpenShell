@@ -77,8 +77,14 @@ pub struct Store {
     directory: PathBuf,
     _lock: File,
     pending_withdrawal: Option<RevocationRecord>,
+    /// A delivery that is not in its file yet. It is saved before
+    /// `pending_withdrawal`, because the file proves the confirmation if the
+    /// gateway stops between the two.
+    unsaved_delivery: Option<WithdrawalDelivery>,
     #[cfg(test)]
     withdrawal_crash: Option<CrashStage>,
+    #[cfg(test)]
+    delivery_fails: bool,
 }
 
 #[cfg(test)]
@@ -128,8 +134,11 @@ impl Store {
             directory: directory.to_path_buf(),
             _lock: lock,
             pending_withdrawal: None,
+            unsaved_delivery: None,
             #[cfg(test)]
             withdrawal_crash: None,
+            #[cfg(test)]
+            delivery_fails: false,
         };
         if store.state_path().exists() {
             store.read_stored()?;
@@ -195,12 +204,15 @@ impl Store {
         self.remove(ATTEMPT_FILE)
     }
 
-    /// The saved means to repeat the final reply of a gateway withdrawal.
+    /// The means to repeat the final reply of a gateway withdrawal.
     ///
     /// The withdrawal is complete without it, so a file that cannot be used
     /// counts as missing.
     #[must_use]
     pub fn delivery(&self) -> Option<WithdrawalDelivery> {
+        if let Some(unsaved) = &self.unsaved_delivery {
+            return Some(unsaved.clone());
+        }
         let bytes = read_private_file(&self.directory.join(DELIVERY_FILE)).ok()??;
         let stored = serde_json::from_slice::<StoredDelivery>(&bytes).ok()?;
         (stored.version == STATE_VERSION && stored.delivery.validate().is_ok())
@@ -220,7 +232,49 @@ impl Store {
 
     /// Remove the saved delivery, usable or not.
     pub fn clear_delivery(&mut self) -> Result<()> {
+        self.unsaved_delivery = None;
+        if self.delivery_blocked() {
+            return Ok(());
+        }
         self.remove(DELIVERY_FILE)
+    }
+
+    /// Whether a directory has the name of the delivery file. It is not ours,
+    /// and no file can replace it.
+    fn delivery_blocked(&self) -> bool {
+        std::fs::symlink_metadata(self.directory.join(DELIVERY_FILE))
+            .is_ok_and(|metadata| metadata.is_dir())
+    }
+
+    /// Save the delivery that waits for it. One that can never be saved stays in
+    /// memory and holds nothing up.
+    fn flush_delivery(&mut self) -> Result<()> {
+        let Some(delivery) = self.unsaved_delivery.clone() else {
+            return Ok(());
+        };
+        if self.delivery_blocked() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.delivery_fails) {
+            return Err(std::io::Error::other("simulated full disk").into());
+        }
+        self.save_delivery(&delivery)?;
+        self.unsaved_delivery = None;
+        Ok(())
+    }
+
+    /// Save the peer's confirmation in `next`, and before it the `delivery` that
+    /// repeats the final reply. [`Self::flush_withdrawal`] retries both.
+    pub(crate) fn stage_confirmation(
+        &mut self,
+        delivery: Option<WithdrawalDelivery>,
+        next: RevocationRecord,
+    ) -> Result<()> {
+        if delivery.is_some() {
+            self.unsaved_delivery = delivery;
+        }
+        self.stage_withdrawal(next)
     }
 
     fn remove(&self, name: &str) -> Result<()> {
@@ -255,6 +309,7 @@ impl Store {
 
     /// Retry a failed withdrawal write while continuing to fence the pairing.
     pub fn flush_withdrawal(&mut self) -> Result<()> {
+        self.flush_delivery()?;
         let Some(next) = &self.pending_withdrawal else {
             return Ok(());
         };
@@ -280,6 +335,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn fail_next_withdrawal_write_at(&mut self, stage: CrashStage) {
         self.withdrawal_crash = Some(stage);
+    }
+
+    /// Fail the next write of a delivery file.
+    #[cfg(test)]
+    pub(crate) fn fail_next_delivery_write(&mut self) {
+        self.delivery_fails = true;
     }
 
     fn state_path(&self) -> PathBuf {
