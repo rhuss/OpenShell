@@ -162,7 +162,8 @@ struct MatrixArgs {
     /// compute driver, which needs its binary in the integration inputs.
     #[arg(long)]
     kubernetes_driver: bool,
-    /// Include rows whose installer needs a Desktop compute driver binary.
+    /// Include rows whose installer needs a gateway with a Desktop compute
+    /// driver.
     #[arg(long)]
     desktop_driver: bool,
 }

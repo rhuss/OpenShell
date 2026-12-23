@@ -173,7 +173,15 @@ let
         base = bases.ubuntu-k3s;
         features = [ feature ];
       }
-    ) features;
+    ) features
+    # Runs only on Docker, so it is not one of the k3s features above.
+    ++ [
+      (mkEnvironment {
+        name = "ubuntu-docker-rootful-gateway-tether";
+        base = bases.ubuntu-docker-rootful;
+        features = [ (import ./gateway-tether.nix { inherit tmachineLib; }) ];
+      })
+    ];
 
   testsuites = [
     {
