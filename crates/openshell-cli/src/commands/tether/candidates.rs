@@ -18,7 +18,6 @@ use std::collections::VecDeque;
 use std::future::{Future, Ready, ready};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -28,7 +27,8 @@ use nix::errno::Errno;
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_tether::FailureKind;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::Instant;
+
+use super::log::report;
 
 /// Candidates verified at once.
 pub(super) const MAX_PENDING_CANDIDATES: usize = 16;
@@ -37,9 +37,6 @@ pub(super) const MAX_PENDING_CANDIDATES: usize = 16;
 pub(super) const CLIENT_HELLO_WAIT: Duration = Duration::from_secs(2);
 
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
-const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(30);
-
-static LAST_ACCEPT_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Network candidates accepted from one listener and verified concurrently.
 pub(super) struct Candidates<'a, S, F: Future> {
@@ -197,25 +194,14 @@ where
                 tracing::debug!(%error, "tether connection failed before accept");
             }
             AcceptFailure::Backoff => {
-                if accept_warning_due(Instant::now()) {
-                    eprintln!("Tether listener cannot accept connections: {error}. Retrying.");
-                }
+                report(&format!(
+                    "Tether listener cannot accept connections: {error}. Retrying."
+                ));
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
             }
             AcceptFailure::Listener => return Err(error),
         }
     }
-}
-
-fn accept_warning_due(now: Instant) -> bool {
-    let mut last = LAST_ACCEPT_WARNING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if last.is_some_and(|last| now.duration_since(last) < ACCEPT_WARNING_INTERVAL) {
-        return false;
-    }
-    *last = Some(now);
-    true
 }
 
 #[derive(Debug, Eq, PartialEq)]

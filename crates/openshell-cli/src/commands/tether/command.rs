@@ -18,6 +18,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use super::enroll::{FreshInvite, InviteMode, enroll_laptop};
 use super::listener::run_listener;
+use super::log::report;
 use super::staging::discard_revoked;
 use super::status::{self, TetherStatusOutput, fingerprint};
 
@@ -141,11 +142,20 @@ pub async fn run_tether(command: TetherCommand) -> Result<i32> {
             println!("{}", status::render(&frame, output)?);
             Ok(())
         }
-        TetherCommand::Listen { state_dir } => {
-            Box::pin(run_listener(open_store(&state_dir).await?)).await
-        }
+        TetherCommand::Listen { state_dir } => return Ok(listen(&state_dir).await),
     };
     done.map(|()| 0)
+}
+
+/// Run the listener. Its errors go to its log like everything else it writes.
+async fn listen(directory: &Path) -> i32 {
+    let result = async { Box::pin(run_listener(open_store(directory).await?)).await };
+    let Err(error) = result.await else {
+        return 0;
+    };
+    let causes: Vec<_> = error.chain().map(ToString::to_string).collect();
+    report(&format!("Tether listener failed: {}", causes.join(": ")));
+    1
 }
 
 async fn replace_addresses(directory: &Path, addresses: &[String]) -> Result<()> {

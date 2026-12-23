@@ -153,7 +153,11 @@ pub(super) fn discard_key(store: &Store) -> Result<()> {
 
 /// Remove a key that outlived the publication of `saved`, so the listener
 /// state never carries the user's credential.
-pub(super) fn reconcile_published(state_dir: &Path, saved: &ListenerStateRecord) -> Result<()> {
+pub(super) fn reconcile_published(
+    state_dir: &Path,
+    saved: &ListenerStateRecord,
+    warn: impl FnOnce(&str),
+) -> Result<()> {
     let path = key_path(state_dir);
     if ![STAGING_KEY, PARTIAL_KEY, RETIRED_KEY]
         .iter()
@@ -162,10 +166,10 @@ pub(super) fn reconcile_published(state_dir: &Path, saved: &ListenerStateRecord)
         return Ok(());
     }
     if exists(&path) && !matches_leaf(&path, &saved.published_leaf) {
-        eprintln!(
+        warn(&format!(
             "{} does not belong to this tether pairing. Move it before giving another account access to this directory.",
             path.display()
-        );
+        ));
         return Ok(());
     }
     remove(&path)

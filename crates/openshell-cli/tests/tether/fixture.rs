@@ -265,6 +265,24 @@ impl Fixture {
         Ok(listener)
     }
 
+    /// Replace the dedicated certificate in the stopped laptop's pairing.
+    pub fn replace_listener_leaf(&mut self, published_leaf: Vec<u8>) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let listener = openshell_tether::state::ListenerStateRecord {
+            generation: 1,
+            published_leaf,
+            ..self.saved_listener()?
+        };
+        let staged = self.path().join("lap-leaf");
+        std::fs::create_dir(&staged)?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
+        openshell_tether::Store::open(&staged)?
+            .commit(None, &openshell_tether::Record::ListenerState(listener))?;
+        self.state = staged;
+        Ok(())
+    }
+
     /// Replace the laptop's state with the enrollment in `phase` that it saved
     /// before publishing `listener`, as if enrollment stopped in between. Its
     /// new directory `name` also holds a staged user key.
@@ -512,14 +530,22 @@ impl Fixture {
             Some("laptop.tether.invalid"),
         );
         let deadline = candidate_deadline(tokio::time::Instant::now());
-        let channel = dial(
-            &self.network.to_string(),
-            &trust,
-            &identity,
-            ChannelPurpose::Active,
-            deadline,
-        )
-        .await?;
+        // The listener binds its port after its control socket.
+        let channel = loop {
+            match dial(
+                &self.network.to_string(),
+                &trust,
+                &identity,
+                ChannelPurpose::Active,
+                deadline,
+            )
+            .await
+            {
+                Ok(channel) => break channel,
+                Err(error) if tokio::time::Instant::now() >= deadline => return Err(error.into()),
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
         let mut gateway = Session::open(channel, Side::Gateway, grant.commit_receipt).await?;
         let mut control = tokio::time::timeout_at(deadline, gateway.next()).await??;
         let withdrawal = openshell_tether::wire::read_frame(&mut control)
