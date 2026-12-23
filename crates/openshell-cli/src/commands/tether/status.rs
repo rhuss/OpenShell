@@ -129,9 +129,15 @@ pub(super) fn render(frame: &Frame, output: TetherStatusOutput) -> Result<String
             Phase::Retrying => "Check connectivity to the approved laptop destinations.",
             Phase::VerificationFailed => "Check the approved addresses and paired peer identity.",
             Phase::Incomplete
+                if status.side == openshell_tether::Side::Laptop
+                    && status.active_streams.is_some() =>
+            {
+                "openshell tether invite is waiting. Run openshell tether approve on the gateway host."
+            }
+            Phase::Incomplete
                 if status.side == openshell_tether::Side::Laptop && status.pairing_id.is_none() =>
             {
-                "No gateway has claimed the invitation. If openshell tether invite is not running, run it again with a new --out file."
+                "No gateway claimed the invitation. Run openshell tether invite again with a new --out file."
             }
             Phase::Incomplete if status.side == openshell_tether::Side::Laptop => {
                 "Resume with openshell tether invite --resume --state-dir DIR."
@@ -227,6 +233,10 @@ impl ListenerDiagnostics {
             .status
             .as_mut()
             .expect("status response includes status");
+        if status.state == Phase::Incomplete {
+            // Only a running enrollment asks, and it has no clients yet.
+            status.active_streams = Some(0);
+        }
         if status.state != Phase::Stopped || !matches!(record, Some(Record::ListenerState(_))) {
             return response;
         }

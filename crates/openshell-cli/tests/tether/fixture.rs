@@ -406,6 +406,14 @@ impl Fixture {
         Ok(())
     }
 
+    /// Wait until a waiting `tether invite` ends, and return its exit code.
+    pub async fn wait_invite_exit(&mut self) -> Result<Option<i32>> {
+        let mut invite = self.listener.take().context("no running invitation")?;
+        Ok(tokio::time::timeout(TEST_WAIT, invite.wait())
+            .await??
+            .code())
+    }
+
     /// Wait until the listener stops on its own.
     pub async fn wait_listener_exit(&mut self) -> Result<()> {
         let mut listener = self.listener.take().context("no running listener")?;
