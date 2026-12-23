@@ -4814,6 +4814,58 @@ mod tests {
             .expect("legacy token")
         }
 
+        /// `/mcp` resolves its callers with a copy of the router's
+        /// authenticator, so a user whose evidence expired is refused there too.
+        #[tokio::test]
+        async fn tether_identity_check_covers_every_caller() {
+            let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let check: PeerIdentityCheck = {
+                let valid = valid.clone();
+                Arc::new(move || {
+                    let valid = valid.load(Ordering::SeqCst);
+                    Box::pin(async move { valid.then(|| mtls_identity("checked-user")) })
+                })
+            };
+            let (recorder, seen) = PrincipalRecorder::new();
+            let mut router = AuthGrpcRouter::with_peer_identity(
+                recorder,
+                None,
+                None,
+                Some(mtls_identity("handshake-user")),
+                true,
+                false,
+            );
+            router.peer_identity_check = Some(check);
+            let mcp = router.caller_authenticator();
+            let list = "/openshell.v1.OpenShell/ListSandboxes";
+            let health = "/openshell.v1.OpenShell/Health";
+
+            let response = router.call(empty_request(list)).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let Some(Principal::User(user)) = seen.lock().unwrap().take() else {
+                panic!("expected a user principal");
+            };
+            assert_eq!(user.identity.subject, "checked-user");
+            assert!(
+                mcp.authenticate(&http::HeaderMap::new(), "/mcp")
+                    .await
+                    .is_ok()
+            );
+
+            valid.store(false, Ordering::SeqCst);
+            for path in [list, health] {
+                let response = router.call(empty_request(path)).await.unwrap();
+                let status = tonic::Status::from_header_map(response.headers()).unwrap();
+                assert_eq!(status.code(), tonic::Code::Unauthenticated, "{path}");
+            }
+            assert!(seen.lock().unwrap().is_none());
+            let refused = mcp
+                .authenticate(&http::HeaderMap::new(), "/mcp")
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+        }
+
         #[tokio::test]
         async fn mtls_peer_identity_fills_missing_principal_when_enabled() {
             let mock = Arc::new(MockAuthenticator::returning(Ok(
