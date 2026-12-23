@@ -132,7 +132,10 @@ async fn tether_named_gateway(cx: &mut Context) -> Result {
         .context("confirm test enrollment")?;
     approval.output(WAIT).await?.success()?;
     listener
-        .stderr_until(WAIT, |line| line == "Tether gateway connected.")
+        .stderr_until(WAIT, |line| {
+            // The listener writes the UTC time in front of each line.
+            line.ends_with(" Tether gateway connected.")
+        })
         .await?;
 
     let ssh_config = client

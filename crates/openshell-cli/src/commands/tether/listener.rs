@@ -2,11 +2,13 @@
 
 //! Foreground listener for a saved tether pairing.
 
+use std::convert::Infallible;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
+use openshell_crypto::pki::certificate_expiry_ms;
 use openshell_tether::control::{Control, ControlRequest, revoke_stopped};
 use openshell_tether::diagnostics::{utc_now_ms, wait_until_ms};
 use openshell_tether::revocation::{
@@ -27,6 +29,7 @@ use tokio::time::Instant;
 
 use super::candidates::{Candidates, client_hello, next_connection};
 use super::enroll::{parse_local_address, parse_network_address};
+use super::log::report;
 use super::staging::reconcile_published;
 use super::status::ListenerDiagnostics;
 
@@ -224,7 +227,7 @@ impl Listener {
         tokio::pin!(shutdown);
         let mut gateways = Candidates::new(&self.peer.network, |socket| self.peer.verify(socket));
         let mut replacement = None;
-        eprintln!("Tether listener waiting for gateway.");
+        report("Tether listener waiting for gateway.");
         'waiting: loop {
             let session = {
                 let connect = self.peer.exchange(
@@ -262,7 +265,7 @@ impl Listener {
                 }
             };
             diagnostics.connected(session.observe());
-            eprintln!("Tether gateway connected.");
+            report("Tether gateway connected.");
             let mut clients = JoinSet::new();
             // Whether the session answers while `replacement` waits for it.
             let mut answers: Pin<Box<dyn Future<Output = bool> + Send>> =
@@ -285,7 +288,9 @@ impl Listener {
                     socket = next_connection(&self.local) => {
                         let mut socket = socket.into_diagnostic()?;
                         if clients.len() >= MAX_CLIENT_STREAMS {
-                            diagnostics.client_refused();
+                            report(&format!(
+                                "Tether listener refused a local client: all {MAX_CLIENT_STREAMS} streams are in use."
+                            ));
                             continue;
                         }
                         let session = session.clone();
@@ -325,7 +330,7 @@ impl Listener {
                 return Ok(None);
             }
             diagnostics.failed(self.publication.pair_id, FailureKind::Interrupted);
-            eprintln!("Tether listener waiting for gateway.");
+            report("Tether listener waiting for gateway.");
         }
     }
 }
@@ -419,7 +424,7 @@ pub async fn run_listener(mut store: Store) -> Result<()> {
     let diagnostics = ListenerDiagnostics::default();
     let saved = match store.read().into_diagnostic()? {
         Some(Record::ListenerState(saved)) => {
-            reconcile_published(store.directory(), &saved)?;
+            reconcile_published(store.directory(), &saved, report)?;
             saved
         }
         Some(Record::Revocation(record)) if record.side == Side::Laptop => {
@@ -439,6 +444,7 @@ pub async fn run_listener(mut store: Store) -> Result<()> {
         }
     };
 
+    let expires_at_ms = certificate_expiry_ms(&saved.published_leaf);
     let bind = Listener::bind(saved, &diagnostics);
     let step = with_owner(
         &mut store,
@@ -468,7 +474,12 @@ pub async fn run_listener(mut store: Store) -> Result<()> {
     };
 
     // The listener stops serving on shutdown itself so live clients drain.
-    let serve = listener.serve(&mut shutdown, &diagnostics);
+    let serve = async {
+        tokio::select! {
+            served = listener.serve(&mut shutdown, &diagnostics) => served,
+            never = report_expiry(expires_at_ms) => match never {},
+        }
+    };
     let step = with_owner(
         &mut store,
         &mut owner,
@@ -501,19 +512,39 @@ pub async fn run_listener(mut store: Store) -> Result<()> {
             .ok_or_else(|| miette!("missing withdrawal generation"))?;
         let result = withdraw_with_receipt(&mut store, id, generation, response.receipt);
         if let Err(error) = result {
-            diagnostics.withdrawal_not_saved(&error);
+            report_unsaved(&error);
         } else {
             let confirmation = tokio::select! {
                 () = &mut shutdown => return Ok(()),
                 result = confirm_exchange(&mut store, exchange) => result,
             };
             if confirmation.is_ok() {
-                eprintln!("{WITHDRAWN}");
+                report(WITHDRAWN);
                 return Ok(());
             }
         }
     }
     Box::pin(serve_pending(store, owner, peer, shutdown, &diagnostics)).await
+}
+
+/// Report a withdrawal that could not be saved. The listener retries it every
+/// second.
+fn report_unsaved(error: &impl std::fmt::Display) {
+    report(&format!(
+        "Tether listener failed to save the withdrawal: {error}. Retrying."
+    ));
+}
+
+/// Report the expiry of the dedicated credential once. From then on the
+/// gateway stays away, and the listener would otherwise only keep waiting.
+async fn report_expiry(expires_at_ms: Option<i64>) -> Infallible {
+    if let Some(expires_at_ms) = expires_at_ms {
+        wait_until_ms(expires_at_ms).await;
+        report(
+            "Tether credential expired. Revoke the pairing with openshell tether revoke, then enroll again with openshell tether invite.",
+        );
+    }
+    std::future::pending().await
 }
 
 async fn run_withdrawal_listener(
@@ -530,7 +561,7 @@ async fn run_withdrawal_listener(
         return Ok(());
     }
     let Some(expires_at_ms) = record.delivery_expires_at_ms() else {
-        eprintln!("{WITHDRAWN}");
+        report(WITHDRAWN);
         return Ok(());
     };
     let bind = async {
@@ -573,7 +604,7 @@ async fn flush_withdrawal(
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<bool> {
     while let Err(error) = store.flush_withdrawal() {
-        diagnostics.withdrawal_not_saved(&error);
+        report_unsaved(&error);
         let retry = tokio::time::sleep(Duration::from_secs(1));
         let step = with_owner(store, owner, diagnostics, shutdown.as_mut(), false, retry).await?;
         if !matches!(step, Step::Done(())) {
@@ -594,8 +625,8 @@ fn abandon_expired_delivery(store: &mut Store) -> Result<bool> {
         .wrap_err("failed to stop tether withdrawal delivery")?
         .is_some();
     if abandoned {
-        eprintln!(
-            "Tether withdrawal delivery stopped because the withdrawn credential expired. Run tether invite to enroll again."
+        report(
+            "Tether withdrawal delivery stopped because the withdrawn credential expired. Run tether invite to enroll again.",
         );
     }
     Ok(abandoned)
@@ -611,7 +642,7 @@ async fn serve_pending(
     diagnostics: &ListenerDiagnostics,
 ) -> Result<()> {
     tokio::pin!(shutdown);
-    eprintln!("Tether listener waiting to reconcile withdrawal.");
+    report("Tether listener waiting to reconcile withdrawal.");
     loop {
         if !flush_withdrawal(&mut store, &mut owner, diagnostics, shutdown.as_mut()).await?
             || abandon_expired_delivery(&mut store)?
@@ -622,7 +653,7 @@ async fn serve_pending(
             return Err(miette!("missing tether withdrawal"));
         };
         let Some(expires_at_ms) = revoked.delivery_expires_at_ms() else {
-            eprintln!("{WITHDRAWN}");
+            report(WITHDRAWN);
             return Ok(());
         };
         let frame = revoked.frame(Operation::Revoke);
@@ -657,7 +688,7 @@ async fn serve_pending(
         };
         match confirmation {
             Ok(()) => {
-                eprintln!("{WITHDRAWN}");
+                report(WITHDRAWN);
                 return Ok(());
             }
             Err(error) => tracing::debug!(%error, "tether withdrawal confirmation pending"),

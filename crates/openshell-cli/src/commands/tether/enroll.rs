@@ -297,7 +297,7 @@ async fn resume_enrollment(
     let mut enrollment = match record {
         Record::Enrollment(enrollment) => enrollment,
         Record::ListenerState(saved) => {
-            staging::reconcile_published(&state_dir, &saved)?;
+            staging::reconcile_published(&state_dir, &saved, |warning| eprintln!("{warning}"))?;
             return Ok(saved);
         }
         Record::Invitation(_) => {
