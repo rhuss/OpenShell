@@ -179,7 +179,7 @@ async fn tether_status_contract() -> Result<()> {
         .write_all(b"yes\n")
         .await?;
     let revoked = tokio::time::timeout(Duration::from_secs(8), revoke.wait_with_output()).await??;
-    assert!(!revoked.status.success());
+    assert_eq!(revoked.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&revoked.stderr).contains("pending gateway confirmation"));
     let pending = wait_state(&fixture, "lap", "revocation_pending").await?;
     assert_eq!(pending["revocation"], "pending");

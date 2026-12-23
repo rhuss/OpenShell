@@ -3088,7 +3088,11 @@ async fn run_async() -> Result<()> {
     match cli.command {
         #[cfg(unix)]
         Some(Commands::Tether { command }) => {
-            return openshell_cli::run_tether(command).await;
+            let exit_code = openshell_cli::run_tether(command).await?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            return Ok(());
         }
 
         // -----------------------------------------------------------
