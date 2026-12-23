@@ -17,15 +17,83 @@ use openshell_tether::session::ClientStream;
 use openshell_tether::state::GrantRecord;
 use openshell_tether::transport::CANDIDATE_BUDGET;
 use openshell_tether::wire::{PairId, Phase};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 /// How long a successful evidence check is reused by the streams and
 /// requests of one session.
 const EVIDENCE_REUSE: Duration = Duration::from_secs(1);
+
+/// Client streams of one session that may be inside the inner TLS handshake
+/// at once.
+pub(super) const MAX_PENDING_HANDSHAKES: usize = 8;
+
+/// How long a stream stays open after its handshake failed, so that the TLS
+/// alert reaches a client that does not close the connection itself.
+const FAILED_HANDSHAKE_LINGER: Duration = Duration::from_secs(1);
+
+/// The client streams of one session that have not finished the inner mTLS
+/// handshake.
+///
+/// Any local process on the laptop can open a stream without a credential.
+/// A stream beyond [`MAX_PENDING_HANDSHAKES`] therefore drops the oldest one
+/// here, so that such streams cannot use up the slots of the session. A
+/// stream leaves this list for good once its client is authenticated.
+#[derive(Default)]
+pub(super) struct PendingHandshakes(Mutex<HandshakeQueue>);
+
+#[derive(Default)]
+struct HandshakeQueue {
+    next_id: u64,
+    /// Oldest first. Dropping a sender drops its stream.
+    waiting: VecDeque<(u64, oneshot::Sender<()>)>,
+}
+
+impl PendingHandshakes {
+    /// Add a new stream. Also returns whether the oldest one had to go.
+    pub(super) fn admit(self: &Arc<Self>) -> (PendingHandshake, bool) {
+        let mut queue = self.0.lock().unwrap();
+        let dropped = queue.waiting.len() >= MAX_PENDING_HANDSHAKES;
+        if dropped {
+            queue.waiting.pop_front();
+        }
+        let id = queue.next_id;
+        queue.next_id += 1;
+        let (keep, dropping) = oneshot::channel();
+        queue.waiting.push_back((id, keep));
+        let handshake = PendingHandshake {
+            id,
+            dropping,
+            pending: self.clone(),
+        };
+        (handshake, dropped)
+    }
+}
+
+/// One stream in [`PendingHandshakes`], until this is dropped.
+pub(super) struct PendingHandshake {
+    id: u64,
+    dropping: oneshot::Receiver<()>,
+    pending: Arc<PendingHandshakes>,
+}
+
+impl PendingHandshake {
+    /// Wait until a newer stream takes this one's place.
+    async fn superseded(&mut self) {
+        let _ = (&mut self.dropping).await;
+    }
+}
+
+impl Drop for PendingHandshake {
+    fn drop(&mut self) {
+        let mut queue = self.pending.0.lock().unwrap();
+        queue.waiting.retain(|(id, _)| *id != self.id);
+    }
+}
 
 /// The approved user's current evidence, checked for every stream and
 /// request of one tether session.
@@ -78,7 +146,8 @@ impl EvidenceCheck {
 /// within [`CANDIDATE_BUDGET`], then enters the ordinary gateway gRPC
 /// authorization path with a tether audit source. The session worker cancels
 /// every stream in a withdrawn pairing, including streams still completing
-/// the handshake.
+/// the handshake. A stream that did not finish it may also give way to a newer
+/// one, see [`PendingHandshakes`].
 pub(super) async fn serve_client(
     stream: ClientStream,
     state: Arc<ServerState>,
@@ -86,6 +155,7 @@ pub(super) async fn serve_client(
     withdrawn: watch::Receiver<Option<PairId>>,
     evidence: Arc<EvidenceCheck>,
     client_failures: &Mutex<FailureLog>,
+    mut handshake: PendingHandshake,
 ) -> Result<()> {
     if !matches!(grant.phase, Phase::Published | Phase::Active) {
         return Err(Error::execution("tether grant is not published"));
@@ -95,8 +165,16 @@ pub(super) async fn serve_client(
         .load_full()
         .ok_or_else(|| Error::config("tethering requires gateway TLS"))?;
     let acceptor = gateway_tls.tether_acceptor(&grant.public_client_issuer)?;
-    let tls_stream =
-        accept_client_tls(&acceptor, stream, grant.pairing_id, client_failures).await?;
+    let tls_stream = tokio::select! {
+        biased;
+        () = handshake.superseded() => {
+            return Err(Error::tls("tether client gave way to newer TLS handshakes"));
+        }
+        accepted = accept_client_tls(&acceptor, stream, grant.pairing_id, client_failures) => {
+            accepted?
+        }
+    };
+    drop(handshake);
 
     let peer_identity = extract_peer_identity(&tls_stream)
         .ok_or_else(|| Error::execution("tether client did not present a certificate"))?;
@@ -195,8 +273,17 @@ where
             ) {
                 log_rejected_certificate(pair, client_failures);
             }
-            // End the H2 body after any TLS alert queued by the acceptor.
-            let _ = stream.shutdown().await;
+            // The acceptor queued a TLS alert. A client that closes in time
+            // ends the stream. Otherwise dropping it resets it, because the
+            // laptop keeps a slot for a stream that only this side ended.
+            let mut rest = tokio::io::sink();
+            let closed = tokio::io::copy(&mut stream, &mut rest);
+            if tokio::time::timeout(FAILED_HANDSHAKE_LINGER, closed)
+                .await
+                .is_ok()
+            {
+                let _ = stream.shutdown().await;
+            }
             Err(Error::tls("tether client TLS handshake failed"))
         }
         Err(_) => Err(Error::tls("tether client TLS handshake timed out")),
@@ -460,6 +547,44 @@ pub(super) mod tests {
         let server = server.unwrap();
         let presented = server.get_ref().1.peer_certificates().unwrap();
         assert_eq!(presented[0].as_ref(), chain.leaf_der.as_slice());
+    }
+
+    #[tokio::test]
+    async fn tether_newer_handshakes_replace_only_unfinished_ones() {
+        let superseded = async |handshake: &mut PendingHandshake| {
+            tokio::time::timeout(Duration::ZERO, handshake.superseded())
+                .await
+                .is_ok()
+        };
+        let pending = Arc::new(PendingHandshakes::default());
+        let mut waiting: Vec<_> = (0..MAX_PENDING_HANDSHAKES)
+            .map(|_| {
+                let (handshake, dropped) = pending.admit();
+                assert!(!dropped);
+                handshake
+            })
+            .collect();
+
+        // A finished handshake makes room and is out of reach for later ones.
+        drop(waiting.remove(3));
+        let (ninth, dropped) = pending.admit();
+        assert!(!dropped);
+        waiting.push(ninth);
+
+        // The next one takes the place of the oldest, and only of that.
+        let (tenth, dropped) = pending.admit();
+        assert!(dropped);
+        waiting.push(tenth);
+        assert!(superseded(&mut waiting[0]).await);
+        for handshake in &mut waiting[1..] {
+            assert!(!superseded(handshake).await);
+        }
+        assert_eq!(
+            pending.0.lock().unwrap().waiting.len(),
+            MAX_PENDING_HANDSHAKES
+        );
+        drop(waiting);
+        assert!(pending.0.lock().unwrap().waiting.is_empty());
     }
 
     #[test]

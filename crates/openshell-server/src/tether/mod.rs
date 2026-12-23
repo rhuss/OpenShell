@@ -39,7 +39,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use enroll::{GatewayInvitation, confirm_publication, enroll_gateway, publication_ack};
-use ingress::{EvidenceCheck, serve_client};
+use ingress::{EvidenceCheck, MAX_PENDING_HANDSHAKES, PendingHandshakes, serve_client};
 use status::GatewayDiagnostics;
 
 /// Start the owner control socket and outbound worker if the gateway has a
@@ -947,6 +947,7 @@ impl GatewayWorker {
         let evidence = Arc::new(EvidenceCheck::new(self.state.clone(), grant.clone()));
         let mut clients = JoinSet::new();
         let client_failures = Arc::new(std::sync::Mutex::new(FailureLog::default()));
+        let handshakes = Arc::new(PendingHandshakes::default());
         let mut control_open = true;
         // The publication on the first control stream is already answered.
         let monitor = self.serve_peer_control(&grant, control, true);
@@ -1012,6 +1013,17 @@ impl GatewayWorker {
                             continue;
                         }
                     };
+                    let (handshake, dropped) = handshakes.admit();
+                    if dropped
+                        && client_failures
+                            .lock()
+                            .unwrap()
+                            .should_emit(FailureKind::ResourceExhausted, Instant::now())
+                    {
+                        tracing::warn!(
+                            "tether dropped the oldest client without a finished TLS handshake: {MAX_PENDING_HANDSHAKES} were already waiting"
+                        );
+                    }
                     let state = self.state.clone();
                     let grant = if current.generation == grant.generation {
                         grant.clone()
@@ -1036,6 +1048,7 @@ impl GatewayWorker {
                                 admission,
                                 evidence,
                                 &client_failures,
+                                handshake,
                             ) => {
                                 if result.is_err() {
                                     tracing::debug!("tether client stream ended");
