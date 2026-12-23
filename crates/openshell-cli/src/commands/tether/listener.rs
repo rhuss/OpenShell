@@ -735,13 +735,17 @@ fn handle_owner_request(
         Operation::Revoke => revoke_stopped(store, request.frame.clone()).into_diagnostic(),
         _ => Err(miette!("unsupported tether listener control operation")),
     };
-    let response = result.unwrap_or_else(|error| Frame {
+    let _ = request.reply.send(owner_reply(request.frame, result));
+}
+
+/// The response to an owner request: its result, or why it was refused.
+pub(super) fn owner_reply(request: Frame, result: Result<Frame>) -> Frame {
+    result.unwrap_or_else(|error| Frame {
         operation: Operation::Error,
         failure: Some(FailureKind::LocalControl),
         message: Some(error.to_string()),
-        ..request.frame
-    });
-    let _ = request.reply.send(response);
+        ..request
+    })
 }
 
 #[cfg(test)]

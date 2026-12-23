@@ -34,6 +34,19 @@ impl Record {
         }
     }
 
+    /// The invitation this record started from. Unlike the pairing, it is
+    /// known before a gateway claims the invitation.
+    #[must_use]
+    pub fn enrollment_id(&self) -> Digest {
+        match self {
+            Self::Invitation(record) => record.invitation_id,
+            Self::Enrollment(record) => record.invitation_id,
+            Self::Grant(record) => record.enrollment_id,
+            Self::ListenerState(record) => record.enrollment_id,
+            Self::Revocation(record) => record.enrollment_id,
+        }
+    }
+
     #[must_use]
     pub fn generation(&self) -> Option<Generation> {
         match self {

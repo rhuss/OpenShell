@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinSet;
 
 use crate::revocation::{RevocationError, abandon_expired_laptop_delivery, withdraw};
 use crate::state::Record;
@@ -67,6 +68,21 @@ impl PeerIdentity {
 pub struct Control {
     listener: UnixListener,
     path: PathBuf,
+    replies: JoinSet<()>,
+}
+
+/// Replies that an owner still sends after it gave up its control socket.
+pub struct Replies(JoinSet<()>);
+
+impl Replies {
+    /// Wait until every answered request has its reply. Answer or drop all
+    /// requests first. A client that does not read delays this only briefly.
+    pub async fn sent(mut self) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while self.0.join_next().await.is_some() {}
+        })
+        .await;
+    }
 }
 
 pub struct ControlRequest {
@@ -106,6 +122,10 @@ pub struct AddressUpdateRequest {
 /// committed. The reply to a revoke carries a message only in this case.
 pub const COMMITMENT_UNKNOWN: &str = "The gateway may still hold the pairing, because it may have committed this enrollment. Ask its owner to run openshell tether revoke on the gateway host. A new enrollment is possible at once.";
 
+/// How long an idempotent request waits for the next owner of a directory
+/// that is changing hands, as from `tether invite` to `tether listen`.
+const OWNER_TRANSITION: Duration = Duration::from_secs(1);
+
 /// Wait after a failed accept, so running out of descriptors does not keep
 /// the owner's loop busy.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -128,7 +148,17 @@ impl Control {
             cleanup_owned_socket(&path);
             return Err(error.into());
         }
-        Ok(Self { listener, path })
+        Ok(Self {
+            listener,
+            path,
+            replies: JoinSet::new(),
+        })
+    }
+
+    /// Give up the socket, so that another owner can bind it once the caller
+    /// releases the store. The returned replies still reach their clients.
+    pub fn close(mut self) -> Replies {
+        Replies(std::mem::take(&mut self.replies))
     }
 
     pub async fn next(&mut self) -> Result<ControlRequest> {
@@ -144,7 +174,8 @@ impl Control {
             .await
             .map_err(|_| ControlError::Protocol)??;
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        while self.replies.try_join_next().is_some() {}
+        self.replies.spawn(async move {
             if let Ok(response) = receiver.await {
                 let _ = crate::wire::write_frame(&mut stream, &response).await;
             }
@@ -158,8 +189,9 @@ pub async fn request(directory: &Path, command: Frame) -> Result<Frame> {
         return Err(ControlError::Protocol);
     }
     let idempotent = command.operation == Operation::StatusRequest
-        || (command.operation == Operation::Revoke && command.pair_id.is_some());
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        || (command.operation == Operation::Revoke
+            && (command.pair_id.is_some() || command.enrollment_id.is_some()));
+    let deadline = tokio::time::Instant::now() + OWNER_TRANSITION;
     loop {
         let response = request_once(directory, &command).await;
         let owner_transition = match &response {
@@ -212,6 +244,7 @@ async fn request_once(directory: &Path, command: &Frame) -> Result<Frame> {
 
 impl Drop for Control {
     fn drop(&mut self) {
+        self.replies.detach_all();
         cleanup_owned_socket(&self.path);
     }
 }
@@ -447,24 +480,51 @@ pub fn status_response(command: &Frame, record: Option<&Record>) -> Frame {
     }
 }
 
+/// The saved record, if the revoke request in `command` names it.
+///
+/// An unclaimed invitation has no pairing and must be named itself.
+pub fn revocable_record(store: &Store, command: &Frame) -> Result<Record> {
+    let record = store.read()?.ok_or(ControlError::Protocol)?;
+    let pairing = record.pairing_id();
+    let named = command
+        .enrollment_id
+        .is_none_or(|enrollment| enrollment == record.enrollment_id())
+        && command.pair_id.is_none_or(|pair| pairing == Some(pair))
+        && (pairing.is_some() || command.enrollment_id.is_some());
+    let current = !matches!(record, Record::Grant(_) | Record::ListenerState(_))
+        || command.generation.is_none()
+        || command.generation == store.generation()?;
+    if named && current {
+        Ok(record)
+    } else {
+        Err(ControlError::Protocol)
+    }
+}
+
 /// Withdraw the saved pairing for an owner request answered from saved state.
 ///
 /// Asking again after a laptop withdrawal's credential expired drops its
 /// delivery obligation, because the gateway no longer dials that pairing.
+///
+/// An unclaimed invitation is discarded.
 pub fn revoke_stopped(store: &mut Store, command: Frame) -> Result<Frame> {
     let now_ms = crate::diagnostics::utc_now_ms().ok_or(ControlError::Protocol)?;
     abandon_expired_laptop_delivery(store, now_ms)?;
-    let record = store.read()?.ok_or(ControlError::Protocol)?;
+    let record = revocable_record(store, &command)?;
+    if matches!(record, Record::Invitation(_)) {
+        store.discard_invitation()?;
+        let mut reply = inspect_response(&command, Some(&record));
+        reply.operation = Operation::RevokeAcknowledged;
+        if let Some(status) = &mut reply.status {
+            status.state = Phase::Revoked;
+            status.revocation = RevocationStatus::Confirmed;
+            status.expires_at = None;
+            status.last_error = None;
+        }
+        return Ok(reply);
+    }
     let pairing = record.pairing_id().ok_or(ControlError::Protocol)?;
     let generation = store.generation()?.ok_or(ControlError::Protocol)?;
-    if command.pair_id.is_some_and(|pair| pair != pairing)
-        || (matches!(record, Record::Grant(_) | Record::ListenerState(_))
-            && command
-                .generation
-                .is_some_and(|expected| expected != generation))
-    {
-        return Err(ControlError::Protocol);
-    }
     let revoked = withdraw(store, pairing, generation)?;
     let mut reply = revoked.frame(Operation::RevokeAcknowledged);
     let inspection = inspect_response(&command, Some(&Record::Revocation(revoked)));
@@ -562,6 +622,43 @@ mod tests {
         drop(stale_control);
         drop(stale_store);
         assert!(!live_path.exists());
+    }
+
+    #[tokio::test]
+    async fn tether_request_waits_for_the_next_owner() {
+        let directory = owner_tempdir();
+        let status = Frame {
+            version: 1,
+            operation: Operation::StatusRequest,
+            pair_id: None,
+            enrollment_id: None,
+            generation: None,
+            receipt: None,
+            status: None,
+            data: None,
+            failure: None,
+            message: None,
+        };
+        // The next owner holds the directory but has not bound its socket yet.
+        let store = Store::open(directory.path()).unwrap();
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let mut control = Control::bind(&store).unwrap();
+            let request = control.next().await.unwrap();
+            request
+                .reply
+                .send(Frame {
+                    message: Some("next owner".into()),
+                    ..request.frame
+                })
+                .unwrap();
+            // An owner that gives up its socket still sends its last reply.
+            let replies = control.close();
+            assert!(!directory.path().join(CONTROL_SOCKET).exists());
+            replies.sent().await;
+        };
+        let (reply, ()) = tokio::join!(request(directory.path(), status), answer);
+        assert_eq!(reply.unwrap().message.as_deref(), Some("next owner"));
     }
 
     #[tokio::test]
