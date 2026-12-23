@@ -128,6 +128,10 @@ pub const COMMITMENT_UNKNOWN: &str = "The gateway may still hold the pairing, be
 /// that is changing hands, as from `tether invite` to `tether listen`.
 const OWNER_TRANSITION: Duration = Duration::from_secs(1);
 
+/// Name of a control socket until its mode is restricted. It is no longer than
+/// the final name, whose length [`socket_path`] checks.
+const UNRESTRICTED_SOCKET: &str = ".control.tmp";
+
 /// Wait after a failed accept, so running out of descriptors does not keep
 /// the owner's loop busy.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -144,10 +148,16 @@ impl Control {
     pub fn bind(store: &Store) -> Result<Self> {
         let path = socket_path(store.directory())?;
         prepare_socket(&path)?;
-        let listener = UnixListener::bind(&path)?;
-        if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        // Clients refuse a socket with an open mode. Restrict it under another
+        // name first, so that none can find it before.
+        let unrestricted = store.directory().join(UNRESTRICTED_SOCKET);
+        cleanup_owned_socket(&unrestricted);
+        let listener = UnixListener::bind(&unrestricted)?;
+        if let Err(error) =
+            std::fs::set_permissions(&unrestricted, std::fs::Permissions::from_mode(0o600))
+                .and_then(|()| std::fs::rename(&unrestricted, &path))
         {
-            cleanup_owned_socket(&path);
+            cleanup_owned_socket(&unrestricted);
             return Err(error.into());
         }
         Ok(Self {
@@ -198,10 +208,14 @@ pub async fn request(directory: &Path, command: Frame) -> Result<Frame> {
         let response = request_once(directory, &command).await;
         let owner_transition = match &response {
             Err(ControlError::Store(crate::store::StoreError::AlreadyLocked)) => true,
+            // The owner gave up its socket somewhere between our look at its
+            // path and its reply.
             Err(ControlError::Io(error)) => matches!(
                 error.kind(),
                 std::io::ErrorKind::BrokenPipe
                     | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::NotFound
                     | std::io::ErrorKind::UnexpectedEof
             ),
             _ => false,
@@ -253,8 +267,9 @@ impl Drop for Control {
 
 /// Remove a stale control socket. The caller holds the exclusive store lock.
 ///
-/// A crash between binding and restricting the socket leaves it with its
-/// creation mode, so the mode matters only while something still listens.
+/// An older owner that crashed between binding and restricting its socket left
+/// it with its creation mode, so the mode matters only while something still
+/// listens.
 fn prepare_socket(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {
@@ -661,6 +676,55 @@ mod tests {
         };
         let (reply, ()) = tokio::join!(request(directory.path(), status), answer);
         assert_eq!(reply.unwrap().message.as_deref(), Some("next owner"));
+    }
+
+    /// Owners replace each other all the time while a client keeps asking.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tether_requests_survive_changing_owners() {
+        let directory = owner_tempdir();
+        let path = directory.path().to_path_buf();
+        let owners = tokio::spawn(async move {
+            for _ in 0..300 {
+                let store = loop {
+                    match Store::open(&path) {
+                        Ok(store) => break store,
+                        // The client answers itself while nobody owns the path.
+                        Err(crate::store::StoreError::AlreadyLocked) => {
+                            tokio::task::yield_now().await;
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                };
+                let mut control = Control::bind(&store).unwrap();
+                let serve = async {
+                    while let Ok(request) = control.next().await {
+                        let response = inspect_response(&request.frame, None);
+                        let _ = request.reply.send(response);
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(1), serve).await;
+                let replies = control.close();
+                drop(store);
+                replies.sent().await;
+            }
+        });
+        while !owners.is_finished() {
+            let status = Frame {
+                version: 1,
+                operation: Operation::StatusRequest,
+                pair_id: None,
+                enrollment_id: None,
+                generation: None,
+                receipt: None,
+                status: None,
+                data: None,
+                failure: None,
+                message: None,
+            };
+            let reply = request(directory.path(), status).await.unwrap();
+            assert_eq!(reply.operation, Operation::StatusResponse);
+        }
+        owners.await.unwrap();
     }
 
     #[tokio::test]
