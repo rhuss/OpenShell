@@ -13,6 +13,9 @@ use openshell_crypto::pki::{
     KeyPair, certificate_der_from_pem, certificate_expiry_ms, certificate_matches_key,
     verify_dedicated_client_certificate,
 };
+use openshell_tether::control::{
+    Control, ControlError, ControlRequest, revocable_record, revoke_stopped,
+};
 use openshell_tether::diagnostics::{utc_now_ms, wait_until_ms};
 use openshell_tether::enrollment::{
     EnrollmentError, GrantPayload, Invitation, LocalEnrollment, check_fresh_invite, claim, invite,
@@ -28,13 +31,16 @@ use openshell_tether::transport::{
 use openshell_tether::wire::{Frame, Operation, PairId, Phase, RevocationStatus};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::candidates::{Candidates, client_hello};
+use super::listener::owner_reply;
 use super::staging::{self, StagedKey};
-use super::status::fingerprint;
+use super::status::{ListenerDiagnostics, fingerprint};
 
 /// Budget for one claim or resume exchange, from accepting its connection.
 const EXCHANGE_BUDGET: Duration = Duration::from_mins(1);
@@ -57,21 +63,113 @@ pub enum InviteMode {
     Resume { state_dir: PathBuf },
 }
 
-/// Run initial enrollment or resume the one record owned by this state directory.
-pub async fn enroll_laptop(store: &mut Store, mode: InviteMode) -> Result<ListenerStateRecord> {
+/// Run initial enrollment or resume the one record owned by this state
+/// directory, and answer its owner meanwhile.
+///
+/// An accepted revoke ends the attempt. The enrollment runs only between owner
+/// requests, and it never waits between publishing the profile and saving the
+/// pairing. A revoke is therefore accepted either before both or after both.
+/// The ports, the profile name and the directory are free when the owner gets
+/// the reply.
+pub async fn enroll_laptop(store: Store, mode: InviteMode) -> Result<ListenerStateRecord> {
+    // Dropped in reverse order, so the socket goes before the lock does.
+    let store = Mutex::new(store);
+    let mut owner = Control::bind(&locked(&store)).into_diagnostic()?;
+    let (reply, response) = {
+        let mut enrollment = Box::pin(enroll(&store, mode));
+        loop {
+            tokio::select! {
+                biased;
+                request = owner.next() => {
+                    if let Some(ended) = answer_owner(&store, request) {
+                        break ended;
+                    }
+                }
+                result = &mut enrollment => return result,
+            }
+        }
+    };
+    let pending = matches!(
+        locked(&store).read(),
+        Ok(Some(Record::Revocation(revoked))) if revoked.status == RevocationStatus::Pending
+    );
+    let replies = owner.close();
+    drop(store);
+    let _ = reply.send(response);
+    replies.sent().await;
+    Err(if pending {
+        miette!(
+            "the owner revoked this tether enrollment; run openshell tether listen with the same state directory until the gateway confirms it"
+        )
+    } else {
+        miette!("the owner revoked this tether enrollment")
+    })
+}
+
+/// Lock the store for one step. No step keeps the lock while it waits.
+fn locked(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Answer one owner request during enrollment. Returns the outstanding reply
+/// if the request ended the attempt.
+fn answer_owner(
+    store: &Mutex<Store>,
+    request: std::result::Result<ControlRequest, ControlError>,
+) -> Option<(oneshot::Sender<Frame>, Frame)> {
+    let ControlRequest { frame, peer, reply } = match request {
+        Ok(request) => request,
+        Err(error) => {
+            tracing::debug!(%error, "tether owner control request failed");
+            return None;
+        }
+    };
+    let mut store = locked(store);
+    let mut ended = false;
+    let result = match frame.operation {
+        _ if !peer.is_owner() => Err(miette!("tether control requires the laptop owner")),
+        Operation::StatusRequest => store
+            .read()
+            .into_diagnostic()
+            .map(|record| ListenerDiagnostics::default().response(&frame, record.as_ref())),
+        Operation::Revoke => {
+            revocable_record(&store, &frame)
+                .into_diagnostic()
+                .and_then(|_| staging::discard_key(&store))
+                .and_then(|()| {
+                    let result = revoke_stopped(&mut store, frame.clone()).into_diagnostic();
+                    // A decision that could not be saved still ends the attempt.
+                    ended =
+                        result.is_ok() || matches!(store.read(), Ok(Some(Record::Revocation(_))));
+                    result
+                })
+        }
+        _ => Err(miette!(
+            "tether enrollment is still waiting for the gateway; only status and revoke are available"
+        )),
+    };
+    let response = owner_reply(frame, result);
+    if ended {
+        return Some((reply, response));
+    }
+    let _ = reply.send(response);
+    None
+}
+
+async fn enroll(store: &Mutex<Store>, mode: InviteMode) -> Result<ListenerStateRecord> {
     match mode {
         InviteMode::Fresh(input) => fresh_enrollment(store, input).await,
         InviteMode::Resume { state_dir } => resume_enrollment(store, state_dir).await,
     }
 }
 
-async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<ListenerStateRecord> {
-    // The listener binds this socket only after enrollment. Fail before one.
-    openshell_tether::control::socket_path(&input.state_dir).into_diagnostic()?;
+async fn fresh_enrollment(store: &Mutex<Store>, input: FreshInvite) -> Result<ListenerStateRecord> {
     let listen_address = parse_network_address(&input.listen_address, input.allow_wildcard)?;
     let local_address = parse_local_address(&input.local_address, listen_address.port())?;
     let now = utc_now_ms().ok_or_else(|| miette!("system time is invalid"))?;
-    check_fresh_invite(store, now).map_err(|error| miette!("{error}"))?;
+    check_fresh_invite(&locked(store), now).map_err(|error| miette!("{error}"))?;
     let network_listener = TcpListener::bind(listen_address)
         .await
         .into_diagnostic()
@@ -94,18 +192,22 @@ async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<Liste
         .wrap_err("failed to fingerprint the dedicated user key")?;
     // The saved invitation accounts for the new key, so the key of the
     // enrollment it replaces makes room first and the new one follows it.
-    let replaced = store.generation().into_diagnostic()?;
-    let commitment_unknown = matches!(
-        store.read().into_diagnostic()?,
-        Some(Record::Enrollment(enrollment))
-            if enrollment.commitment_unknown() && now < enrollment.credential_expires_at_ms
-    );
-    staging::retire(store)?;
-    let invitation = invite(store, &input.invitation_path, user_key_digest);
-    if matches!(store.generation(), Ok(current) if current == replaced) {
-        // Nothing was replaced, and the enrollment may still be resumable.
-        staging::restore(&staging::key_path(&input.state_dir))?;
-    }
+    let (invitation, commitment_unknown) = {
+        let mut store = locked(store);
+        let replaced = store.generation().into_diagnostic()?;
+        let commitment_unknown = matches!(
+            store.read().into_diagnostic()?,
+            Some(Record::Enrollment(enrollment))
+                if enrollment.commitment_unknown() && now < enrollment.credential_expires_at_ms
+        );
+        staging::retire(&store)?;
+        let invitation = invite(&mut store, &input.invitation_path, user_key_digest);
+        if matches!(store.generation(), Ok(current) if current == replaced) {
+            // Nothing was replaced, and the enrollment may still be resumable.
+            staging::restore(&staging::key_path(&input.state_dir))?;
+        }
+        (invitation, commitment_unknown)
+    };
     let invitation =
         invitation.map_err(|error| miette!("failed to create the tether invitation: {error}"))?;
     staging::discard_retired(&input.state_dir)?;
@@ -140,7 +242,7 @@ async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<Liste
     // A saved enrollment refers to the key, and resume needs it. Saving can
     // fail after the claim is already installed, so only an invitation that
     // is still unclaimed releases the key.
-    if claimed.is_ok() || !matches!(store.read(), Ok(Some(Record::Invitation(_)))) {
+    if claimed.is_ok() || !matches!(locked(store).read(), Ok(Some(Record::Invitation(_)))) {
         staged_key.keep();
     }
     let (mut enrollment, mut channel, deadline) = claimed?;
@@ -174,8 +276,11 @@ async fn fresh_enrollment(store: &mut Store, input: FreshInvite) -> Result<Liste
     serve_resume(context, network_listener).await
 }
 
-async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<ListenerStateRecord> {
-    let record = store
+async fn resume_enrollment(
+    store: &Mutex<Store>,
+    state_dir: PathBuf,
+) -> Result<ListenerStateRecord> {
+    let record = locked(store)
         .read()
         .map_err(|error| miette!("invalid tether state: {error}"))?;
     let Some(record) = record else {
@@ -185,7 +290,7 @@ async fn resume_enrollment(store: &mut Store, state_dir: PathBuf) -> Result<List
     };
     // An interrupted save may have left the record without a durable directory
     // entry. The gateway must not rely on it before that is finished.
-    store
+    locked(store)
         .sync()
         .into_diagnostic()
         .wrap_err("failed to save the tether enrollment")?;
@@ -313,7 +418,7 @@ async fn wait_for_expiry(deadline_ms: i64) {
 }
 
 struct ResumeContext<'a> {
-    store: &'a mut Store,
+    store: &'a Mutex<Store>,
     input: &'a FreshInvite,
     enrollment: &'a mut EnrollmentRecord,
     transport: TransportIdentity,
@@ -346,7 +451,7 @@ async fn claim_candidate(
 /// Returns the saved claimed enrollment with the channel and deadline of
 /// the claim that created it.
 async fn accept_claim(
-    store: &mut Store,
+    store: &Mutex<Store>,
     listener: &TcpListener,
     invitation: &Invitation,
     local: impl Fn() -> LocalEnrollment,
@@ -372,7 +477,8 @@ async fn accept_claim(
             }
         };
         let now = utc_now_ms().ok_or_else(|| miette!("system time is invalid"))?;
-        match claim(store, &request, now, local()) {
+        let claimed = claim(&mut locked(store), &request, now, local());
+        match claimed {
             Ok(enrollment) => return Ok((enrollment, channel, deadline)),
             Err(error @ (EnrollmentError::Protocol | EnrollmentError::InvalidSecret)) => {
                 tracing::debug!(%error, "tether claim candidate rejected");
@@ -524,16 +630,7 @@ async fn publish_and_confirm(
     // The published profile holds the key now. The listener state may be handed
     // to another account, so it is saved only once the staged copy is gone.
     staging::remove(&context.key_path)?;
-    let expected = context
-        .store
-        .generation()
-        .map_err(|error| miette!("invalid tether state: {error}"))?;
-    let mut listener_state = listener_state(context.enrollment);
-    listener_state.generation = expected.map_or(1, |generation| generation + 1);
-    context
-        .store
-        .commit(expected, &Record::ListenerState(listener_state.clone()))
-        .map_err(|error| miette!("failed to persist the tether listener state: {error}"))?;
+    let listener_state = save_pairing(context.store, context.enrollment)?;
 
     let mut published = receipt_frame(
         Operation::Published,
@@ -744,7 +841,25 @@ fn pem_certificate(pem: &str) -> Result<Vec<u8>> {
         .wrap_err("invalid gateway profile certificate PEM")
 }
 
-fn commit_enrollment(store: &mut Store, enrollment: EnrollmentRecord) -> Result<()> {
+/// Save the published enrollment as the pairing that the listener serves.
+fn save_pairing(
+    store: &Mutex<Store>,
+    enrollment: &EnrollmentRecord,
+) -> Result<ListenerStateRecord> {
+    let mut store = locked(store);
+    let expected = store
+        .generation()
+        .map_err(|error| miette!("invalid tether state: {error}"))?;
+    let mut listener_state = listener_state(enrollment);
+    listener_state.generation = expected.map_or(1, |generation| generation + 1);
+    store
+        .commit(expected, &Record::ListenerState(listener_state.clone()))
+        .map_err(|error| miette!("failed to persist the tether listener state: {error}"))?;
+    Ok(listener_state)
+}
+
+fn commit_enrollment(store: &Mutex<Store>, enrollment: EnrollmentRecord) -> Result<()> {
+    let mut store = locked(store);
     let expected = store
         .generation()
         .map_err(|error| miette!("invalid tether state: {error}"))?;
@@ -904,8 +1019,8 @@ mod tests {
             local_address: format!("127.0.0.1:{local_port}"),
             invitation_path,
         };
-        let mut store = Store::open(state_dir).unwrap();
-        tokio::spawn(async move { enroll_laptop(&mut store, InviteMode::Fresh(input)).await })
+        let store = Store::open(state_dir).unwrap();
+        tokio::spawn(async move { enroll_laptop(store, InviteMode::Fresh(input)).await })
     }
 
     /// Save a claimed enrollment the gateway never committed.
@@ -1041,11 +1156,11 @@ mod tests {
                 };
                 let store = Store::open(state.path()).unwrap();
                 let enrollment_task = {
-                    let mut store = store;
+                    let store = store;
                     let input = input.clone();
-                    tokio::spawn(async move {
-                        enroll_laptop(&mut store, InviteMode::Fresh(input)).await
-                    })
+                    tokio::spawn(
+                        async move { enroll_laptop(store, InviteMode::Fresh(input)).await },
+                    )
                 };
                 wait_for_file(&invitation_path).await;
                 let (invitation_id, secret, laptop_ca, laptop_digest) =
@@ -1178,10 +1293,10 @@ mod tests {
 
                 let store = Store::open(state.path()).unwrap();
                 let resume_task = {
-                    let mut store = store;
+                    let store = store;
                     let state_dir = state.path().to_path_buf();
                     tokio::spawn(async move {
-                        enroll_laptop(&mut store, InviteMode::Resume { state_dir }).await
+                        enroll_laptop(store, InviteMode::Resume { state_dir }).await
                     })
                 };
                 let mut committed_channel = dial_until(
@@ -1261,10 +1376,10 @@ mod tests {
                 drop(gap_store);
                 let gap_store = Store::open(expired.path()).unwrap();
                 let gap_task = {
-                    let mut store = gap_store;
+                    let store = gap_store;
                     let state_dir = expired.path().to_path_buf();
                     tokio::spawn(async move {
-                        enroll_laptop(&mut store, InviteMode::Resume { state_dir }).await
+                        enroll_laptop(store, InviteMode::Resume { state_dir }).await
                     })
                 };
                 let mut gap_channel = dial_until(
@@ -1297,7 +1412,7 @@ mod tests {
                     .commit(Some(1), &Record::Enrollment(refused_record))
                     .unwrap();
                 let result = enroll_laptop(
-                    &mut refused_store,
+                    refused_store,
                     InviteMode::Resume {
                         state_dir: precommit.path().to_path_buf(),
                     },
@@ -1322,7 +1437,7 @@ mod tests {
                 let result = tokio::time::timeout(
                     Duration::from_secs(2),
                     enroll_laptop(
-                        &mut expired_store,
+                        expired_store,
                         InviteMode::Resume {
                             state_dir: credential_expired.path().to_path_buf(),
                         },
@@ -1528,10 +1643,10 @@ mod tests {
 
         fn resume(&self) -> JoinHandle<Result<ListenerStateRecord>> {
             let state_dir = self.state.path().to_path_buf();
-            let mut store = Store::open(&state_dir).unwrap();
-            tokio::spawn(async move {
-                enroll_laptop(&mut store, InviteMode::Resume { state_dir }).await
-            })
+            let store = Store::open(&state_dir).unwrap();
+            tokio::spawn(
+                async move { enroll_laptop(store, InviteMode::Resume { state_dir }).await },
+            )
         }
 
         fn frame(&self, operation: Operation) -> Frame {
@@ -1672,16 +1787,16 @@ mod tests {
         with_profiles(async {
             let state = owner_tempdir();
             let resume = || async {
-                let mut store = Store::open(state.path()).unwrap();
+                let store = Store::open(state.path()).unwrap();
                 let state_dir = state.path().to_path_buf();
-                enroll_laptop(&mut store, InviteMode::Resume { state_dir })
+                enroll_laptop(store, InviteMode::Resume { state_dir })
                     .await
                     .err()
                     .expect("an enrollment without a claim was resumed")
                     .to_string()
             };
 
-            // Revoke does not accept an invitation that nobody claimed.
+            // Nobody claimed the invitation, so only a fresh one helps.
             let exports = owner_tempdir();
             invite(
                 &mut Store::open(state.path()).unwrap(),
@@ -1713,6 +1828,215 @@ mod tests {
                     panic!("a withdrawn enrollment was resumed");
                 };
                 assert!(error.to_string().contains(step), "{error}");
+            }
+        })
+        .await;
+    }
+
+    async fn owner_request(state_dir: &Path, request: Frame) -> Frame {
+        openshell_tether::control::request(state_dir, request)
+            .await
+            .unwrap()
+    }
+
+    async fn owner_status(state_dir: &Path) -> Frame {
+        owner_request(
+            state_dir,
+            frame(Operation::StatusRequest, None, None, None, None),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn tether_owner_discards_a_waiting_invitation() {
+        with_profiles(async {
+            let exports = owner_tempdir();
+            let state = owner_tempdir();
+            let export = exports.path().join("invitation.json");
+            let (listen_port, local_port) = free_ports().await;
+            let task = start_fresh_on(state.path(), export.clone(), listen_port, local_port);
+            wait_for_file(&export).await;
+            let (invitation_id, _, laptop_ca, laptop_digest) = invitation_values(&export);
+
+            let inspection = owner_status(state.path()).await;
+            assert_eq!(inspection.enrollment_id, Some(invitation_id));
+            let status = inspection.status.unwrap();
+            assert_eq!(status.state, Phase::Incomplete);
+            assert_eq!(status.active_streams, Some(0));
+
+            // Gateway commands and a revoke of something else change nothing.
+            let revoke = frame(Operation::Revoke, None, None, None, None);
+            for refused in [
+                frame(Operation::Approve, None, None, None, None),
+                frame(Operation::AddressUpdate, None, None, None, None),
+                revoke.clone(),
+                Frame {
+                    enrollment_id: Some([0xee; 32]),
+                    ..revoke.clone()
+                },
+                Frame {
+                    pair_id: Some(PairId([0xee; 16])),
+                    enrollment_id: Some(invitation_id),
+                    ..revoke.clone()
+                },
+            ] {
+                let reply = owner_request(state.path(), refused).await;
+                assert_eq!(reply.operation, Operation::Error);
+            }
+            assert!(staging::key_path(state.path()).exists());
+            assert!(!task.is_finished());
+
+            let revoke = Frame {
+                enrollment_id: Some(invitation_id),
+                ..revoke
+            };
+            let reply = owner_request(state.path(), revoke).await;
+            assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+            assert_eq!(
+                reply.status.unwrap().revocation,
+                RevocationStatus::Confirmed
+            );
+
+            // Everything is free as soon as the owner has the reply.
+            assert!(saved_record(state.path()).is_none());
+            assert!(!staging::key_path(state.path()).exists());
+            for port in [listen_port, local_port] {
+                TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            }
+            drop(reserve_client_profile("tether-recovery-demo").unwrap());
+            let trust = PeerTrust::new(laptop_ca, laptop_digest, Some("laptop.tether.invalid"));
+            let gateway = TransportIdentity::generate(Side::Gateway).unwrap();
+            let late = dial(
+                &format!("127.0.0.1:{listen_port}"),
+                &trust,
+                &gateway,
+                ChannelPurpose::Claim,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+            assert!(matches!(late, Err(TransportError::Connect)));
+            let Err(error) = task.await.unwrap() else {
+                panic!("a revoked invitation finished");
+            };
+            assert!(error.to_string().contains("revoked"), "{error}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tether_owner_ends_a_waiting_enrollment() {
+        with_profiles(async {
+            for (name, phase, status, unknown) in [
+                (
+                    "tether-owner-claimed",
+                    Phase::Claimed,
+                    RevocationStatus::Confirmed,
+                    false,
+                ),
+                (
+                    "tether-owner-issued",
+                    Phase::Issued,
+                    RevocationStatus::Confirmed,
+                    true,
+                ),
+                (
+                    "tether-owner-committed",
+                    Phase::Committed,
+                    RevocationStatus::Pending,
+                    false,
+                ),
+            ] {
+                let expires_at_ms = utc_now_ms().unwrap() + 600_000;
+                let enrollment = IssuedEnrollment::save(name, phase, expires_at_ms).await;
+                let state_dir = enrollment.state.path();
+                let resumed = enrollment.resume();
+                // The laptop waits for the gateway's answer to its request.
+                let (mut channel, deadline) = enrollment.dial().await;
+                let inspection = owner_status(state_dir).await;
+                assert_eq!(inspection.pair_id, Some(enrollment.record.pairing_id));
+                assert_eq!(inspection.status.unwrap().active_streams, Some(0));
+
+                let revoke = frame(
+                    Operation::Revoke,
+                    Some(enrollment.record.pairing_id),
+                    None,
+                    None,
+                    None,
+                );
+                let reply = owner_request(state_dir, revoke).await;
+                assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+                assert_eq!(reply.status.unwrap().revocation, status, "{name}");
+                assert_eq!(reply.message.is_some(), unknown, "{name}");
+
+                // The gateway's commitment comes too late to publish anything.
+                let _ = write_frame(
+                    &mut channel,
+                    &enrollment.frame(Operation::Committed),
+                    deadline,
+                )
+                .await;
+                assert!(read_frame(&mut channel, deadline).await.is_err());
+                let Err(error) = resumed.await.unwrap() else {
+                    panic!("{name} finished after its owner revoked it");
+                };
+                assert!(error.to_string().contains("revoked"), "{error}");
+                assert_eq!(
+                    error.to_string().contains("tether listen"),
+                    status == RevocationStatus::Pending,
+                    "{error}"
+                );
+                assert!(get_gateway_metadata(name).is_none());
+                assert!(!enrollment.key_path().exists());
+                assert!(matches!(
+                    saved_record(state_dir),
+                    Some(Record::Revocation(saved)) if saved.status == status
+                ));
+            }
+        })
+        .await;
+    }
+
+    /// The gateway's commitment and the owner's revoke arrive together. One of
+    /// them comes first, and both sides of the result agree on which.
+    #[tokio::test]
+    async fn tether_publication_and_revoke_do_not_mix() {
+        with_profiles(async {
+            for round in 0..12_u64 {
+                let name = format!("tether-race-{round}");
+                let expires_at_ms = utc_now_ms().unwrap() + 600_000;
+                let enrollment = IssuedEnrollment::save(&name, Phase::Issued, expires_at_ms).await;
+                let resumed = enrollment.resume();
+                let (mut channel, deadline) = enrollment.dial().await;
+                let committed = enrollment.frame(Operation::Committed);
+                let revoke = frame(
+                    Operation::Revoke,
+                    Some(enrollment.record.pairing_id),
+                    None,
+                    None,
+                    None,
+                );
+                let (_, reply) = tokio::join!(
+                    async {
+                        // Later in every round, until the revoke comes first.
+                        let start = std::time::Instant::now();
+                        while start.elapsed() < Duration::from_micros(20 * round) {
+                            tokio::task::yield_now().await;
+                        }
+                        write_frame(&mut channel, &committed, deadline).await
+                    },
+                    owner_request(enrollment.state.path(), revoke),
+                );
+                drop(channel);
+                let _ = resumed.await.unwrap();
+                assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+                let Some(Record::Revocation(saved)) = saved_record(enrollment.state.path()) else {
+                    panic!("round {round} lost the withdrawal");
+                };
+                // A published pairing owes the gateway its withdrawal. Without
+                // one, nothing may be published.
+                let published = get_gateway_metadata(&name).is_some();
+                assert_eq!(saved.status == RevocationStatus::Pending, published);
+                assert_eq!(saved.commitment_unknown(), !published);
             }
         })
         .await;
@@ -1772,10 +2096,10 @@ mod tests {
             assert!(Path::new(&claimed.client_key_reference).exists());
 
             // The same gateway can continue with the preserved key.
-            let mut store = Store::open(state.path()).unwrap();
+            let store = Store::open(state.path()).unwrap();
             let state_dir = state.path().to_path_buf();
             let resumed = tokio::spawn(async move {
-                enroll_laptop(&mut store, InviteMode::Resume { state_dir }).await
+                enroll_laptop(store, InviteMode::Resume { state_dir }).await
             });
             let mut channel =
                 dial_until(&address, &trust, &gateway, ChannelPurpose::Resume, deadline).await;

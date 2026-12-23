@@ -12,7 +12,7 @@ use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use openshell_tether::control::{AddressUpdateRequest, ApprovalPreview, ApproveRequest, request};
 use openshell_tether::routes::Routes;
-use openshell_tether::store::Store;
+use openshell_tether::store::{Store, StoreError};
 use openshell_tether::wire::{Frame, Operation, Phase, RevocationStatus, Side};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -44,7 +44,8 @@ pub enum TetherCommand {
         #[arg(short = 'o', long, value_enum, default_value_t)]
         output: TetherStatusOutput,
     },
-    /// Revoke the saved pairing and its dedicated gateway credential.
+    /// Revoke the saved pairing and its dedicated gateway credential, or end an
+    /// enrollment that still waits for the gateway.
     ///
     /// Exits with 0 when the withdrawal is complete, and with 3 when local
     /// access is closed but the gateway may still hold the pairing.
@@ -141,7 +142,7 @@ pub async fn run_tether(command: TetherCommand) -> Result<i32> {
             Ok(())
         }
         TetherCommand::Listen { state_dir } => {
-            Box::pin(run_listener(open_store(&state_dir)?)).await
+            Box::pin(run_listener(open_store(&state_dir).await?)).await
         }
     };
     done.map(|()| 0)
@@ -171,10 +172,24 @@ async fn replace_addresses(directory: &Path, addresses: &[String]) -> Result<()>
     Ok(())
 }
 
-fn open_store(path: &Path) -> Result<Store> {
-    Store::open(path)
-        .into_diagnostic()
-        .wrap_err("failed to open tether state directory")
+/// Time for which a new owner waits for the state directory. A command such
+/// as `tether status` holds it briefly while no owner runs.
+const STORE_WAIT: Duration = Duration::from_secs(1);
+
+async fn open_store(path: &Path) -> Result<Store> {
+    let deadline = Instant::now() + STORE_WAIT;
+    loop {
+        match Store::open(path) {
+            Err(StoreError::AlreadyLocked) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => {
+                return result
+                    .into_diagnostic()
+                    .wrap_err("failed to open tether state directory");
+            }
+        }
+    }
 }
 
 async fn invite(input: InviteArgs) -> Result<()> {
@@ -208,13 +223,13 @@ async fn invite(input: InviteArgs) -> Result<()> {
         (InviteMode::Fresh(fresh), Some(name))
     };
 
-    let mut store = open_store(&state_dir)?;
+    let store = open_store(&state_dir).await?;
     // Stopping enrollment drops its partial state: an unclaimed staging key,
     // a staged profile and the profile name reservation.
     let mut interrupt = signal(SignalKind::interrupt()).into_diagnostic()?;
     let mut terminate = signal(SignalKind::terminate()).into_diagnostic()?;
     let saved = tokio::select! {
-        saved = enroll_laptop(&mut store, mode) => saved?,
+        saved = enroll_laptop(store, mode) => saved?,
         _ = interrupt.recv() => return Err(miette!("tether enrollment interrupted")),
         _ = terminate.recv() => return Err(miette!("tether enrollment interrupted")),
     };
@@ -225,8 +240,8 @@ async fn invite(input: InviteArgs) -> Result<()> {
         );
     }
 
-    // Drop enrollment state and credentials before replacing the process.
-    drop(store);
+    // Enrollment released its state, socket and ports. Drop the credentials
+    // before replacing the process.
     drop(saved);
     let executable = std::env::current_exe().into_diagnostic()?;
     Err(std::process::Command::new(executable)
@@ -327,7 +342,11 @@ async fn revoke(directory: &Path) -> Result<i32> {
                 eprintln!("Local tether access closed. {message}");
                 return Ok(GATEWAY_UNCONFIRMED);
             }
-            println!("Tether pairing revoked.");
+            if response.pair_id.is_some() {
+                println!("Tether pairing revoked.");
+            } else {
+                println!("Tether invitation revoked.");
+            }
             Ok(0)
         }
         _ => Err(miette!("tether owner did not confirm withdrawal")),
@@ -348,18 +367,35 @@ async fn revoke_local(directory: &Path) -> Result<Frame> {
         message: None,
     };
     let preview = owner_request(directory, query.clone()).await?;
-    let pair = preview
-        .pair_id
-        .ok_or_else(|| miette!("no saved tether pairing to revoke"))?;
     let status = preview
         .status
         .ok_or_else(|| miette!("missing tether pairing status"))?;
+    // An unclaimed invitation has no pairing yet and is named by itself.
+    let (label, id, target) = match (preview.pair_id, preview.enrollment_id) {
+        (Some(pair), _) => (
+            "Pairing",
+            BASE64_STANDARD.encode(pair.0),
+            Frame {
+                pair_id: Some(pair),
+                ..query
+            },
+        ),
+        (None, Some(invitation)) => (
+            "Invitation",
+            BASE64_STANDARD.encode(invitation),
+            Frame {
+                enrollment_id: Some(invitation),
+                ..query
+            },
+        ),
+        (None, None) => return Err(miette!("no saved tether pairing to revoke")),
+    };
     if status.revocation == RevocationStatus::None {
-        eprintln!("Pairing {}", BASE64_STANDARD.encode(pair.0));
+        eprintln!("{label} {id}");
         if let Some(peer) = status.peer_fingerprint {
             eprintln!("Peer SHA-256 fingerprint {}", fingerprint(&peer));
         }
-        eprint!("Revoke this tether pairing? [y/N] ");
+        eprint!("Revoke this tether {}? [y/N] ", label.to_lowercase());
         io::stderr().flush().into_diagnostic()?;
         if !tokio::task::spawn_blocking(read_confirmation)
             .await
@@ -373,12 +409,15 @@ async fn revoke_local(directory: &Path) -> Result<Frame> {
         directory,
         Frame {
             operation: Operation::Revoke,
-            pair_id: Some(pair),
-            ..query
+            ..target.clone()
         },
     )
     .await?;
-    if response.operation != Operation::RevokeAcknowledged || response.pair_id != Some(pair) {
+    // A gateway may have claimed the invitation while the owner confirmed.
+    if response.operation != Operation::RevokeAcknowledged
+        || (target.pair_id.is_some() && response.pair_id != target.pair_id)
+        || (target.enrollment_id.is_some() && response.enrollment_id != target.enrollment_id)
+    {
         return Err(miette!("invalid tether withdrawal response"));
     }
     Ok(response)

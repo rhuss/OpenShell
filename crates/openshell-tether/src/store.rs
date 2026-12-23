@@ -187,6 +187,19 @@ impl Store {
         }
     }
 
+    /// Remove an unclaimed invitation, so that no gateway can claim it.
+    ///
+    /// A crash may undo the removal, but the laptop identity that serves the
+    /// invitation is never saved, so the invitation stays useless.
+    pub fn discard_invitation(&mut self) -> Result<()> {
+        if !matches!(self.read()?, Some(Record::Invitation(_))) {
+            return Err(StoreError::Conflict);
+        }
+        std::fs::remove_file(self.state_path())?;
+        let _ = self.sync();
+        Ok(())
+    }
+
     /// Finish making the installed record durable.
     pub fn sync(&self) -> Result<()> {
         sync_directory(&self.directory)

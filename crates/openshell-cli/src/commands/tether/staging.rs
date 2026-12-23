@@ -136,16 +136,17 @@ pub(super) fn discard_retired(state_dir: &Path) -> Result<()> {
 /// A directory in use by another process is left alone, because that process
 /// answers for its key.
 pub(super) fn discard_revoked(state_dir: &Path) -> Result<()> {
-    let Ok(store) = Store::open_existing(state_dir) else {
-        return Ok(());
-    };
-    let path = key_path(state_dir);
+    Store::open_existing(state_dir).map_or(Ok(()), |store| discard_key(&store))
+}
+
+/// Remove the key that the record in `store` accounts for, before its owner
+/// revokes the record.
+pub(super) fn discard_key(store: &Store) -> Result<()> {
+    let path = key_path(store.directory());
     match store.read().into_diagnostic()? {
-        Some(record @ (Record::Enrollment(_) | Record::ListenerState(_)))
-            if !exists(&path) || accounts_for(Some(&record), &path) =>
-        {
-            remove(&path)
-        }
+        Some(
+            record @ (Record::Invitation(_) | Record::Enrollment(_) | Record::ListenerState(_)),
+        ) if !exists(&path) || accounts_for(Some(&record), &path) => remove(&path),
         _ => Ok(()),
     }
 }

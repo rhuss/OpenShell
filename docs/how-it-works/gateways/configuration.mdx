@@ -79,7 +79,10 @@ If enrollment stops before publication, run
 with the saved enrollment state. The command waits for the gateway until the
 invitation expires. Once the laptop has received its credential, the gateway may
 have committed the enrollment without the laptop knowing, so the command then
-waits until that credential expires.
+waits until that credential expires. While `tether invite` waits, you can run
+`openshell tether status` and `openshell tether revoke` with the same state
+directory. Revoking ends the command and discards an invitation that no
+gateway has claimed.
 
 The laptop listener always binds the `--listen` address it enrolled with. A
 laptop that moves between networks should enroll with

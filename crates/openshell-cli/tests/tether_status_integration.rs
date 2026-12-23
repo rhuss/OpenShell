@@ -165,11 +165,22 @@ async fn tether_status_contract() -> Result<()> {
             .contains("tether listen")
     );
 
+    let revoked = revoke_laptop(&fixture).await?;
+    assert_eq!(revoked.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&revoked.stderr).contains("pending gateway confirmation"));
+    let pending = wait_state(&fixture, "lap", "revocation_pending").await?;
+    assert_eq!(pending["revocation"], "pending");
+    Ok(())
+}
+
+/// Run `tether revoke` for the laptop and confirm its prompt.
+async fn revoke_laptop(fixture: &Fixture) -> Result<Output> {
     let mut revoke = fixture
         .cli()
         .args(["tether", "revoke", "--state-dir"])
         .arg(fixture.path().join("lap"))
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     revoke
@@ -178,11 +189,64 @@ async fn tether_status_contract() -> Result<()> {
         .context("missing confirmation input")?
         .write_all(b"yes\n")
         .await?;
-    let revoked = tokio::time::timeout(Duration::from_secs(8), revoke.wait_with_output()).await??;
-    assert_eq!(revoked.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&revoked.stderr).contains("pending gateway confirmation"));
-    let pending = wait_state(&fixture, "lap", "revocation_pending").await?;
-    assert_eq!(pending["revocation"], "pending");
+    Ok(tokio::time::timeout(Duration::from_secs(8), revoke.wait_with_output()).await??)
+}
+
+#[tokio::test]
+async fn tether_invite_answers_its_owner() -> Result<()> {
+    let mut fixture = Fixture::new().await?;
+    fixture.begin_invite().await?;
+    let waiting = wait_state(&fixture, "lap", "incomplete").await?;
+    assert_eq!(waiting["side"], "laptop");
+    assert_eq!(waiting["active_streams"], 0);
+    assert!(waiting["pairing_id"].is_null());
+
+    // A declined approval leaves the laptop without credentials and its
+    // enrollment incomplete.
+    assert!(!fixture.approve("no").await?.status.success());
+    wait_state(&fixture, "lap", "incomplete").await?;
+    let table = inspect(&fixture, "lap", false).await?;
+    assert!(table.contains("openshell tether approve"), "{table}");
+    assert_eq!(fixture.profile_count(), 0);
+
+    // Revoking ends the attempt for good and frees everything it held.
+    let revoked = revoke_laptop(&fixture).await?;
+    assert_eq!(revoked.status.code(), Some(0), "{}", output_text(&revoked));
+    assert!(output_text(&revoked).contains("Tether invitation revoked."));
+    assert_eq!(fixture.wait_invite_exit().await?, Some(1));
+    let log = fixture.listener_log();
+    assert!(log.contains("revoked"), "{log}");
+    assert!(!fixture.path().join("lap/user-key.pem").exists());
+    TcpListener::bind(fixture.local_address()).await?;
+    let late = fixture.approve("yes").await?;
+    assert!(!late.status.success());
+    assert_eq!(fixture.profile_count(), 0);
+
+    // A fresh invitation works at once. Its owner can ask for the status at
+    // any moment, also while the listener takes over.
+    std::fs::remove_file(&fixture.invitation)?;
+    fixture.begin_invite().await?;
+    let polling = async {
+        let mut states = Vec::new();
+        loop {
+            let observed: Value = serde_json::from_str(&inspect(&fixture, "lap", true).await?)?;
+            let state = observed["state"].as_str().context("state")?.to_owned();
+            if states.last() != Some(&state) {
+                states.push(state.clone());
+            }
+            if state == "connected" {
+                break Ok::<_, anyhow::Error>(states);
+            }
+        }
+    };
+    let (states, approved) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(20), polling),
+        fixture.approve("yes")
+    );
+    assert!(approved?.status.success());
+    let states = states.with_context(|| fixture.listener_log())??;
+    assert_eq!(states[0], "incomplete");
+    fixture.wait_authenticated().await?;
     Ok(())
 }
 
