@@ -45,6 +45,34 @@ impl RevocationRecord {
             .as_ref()
             .map(|control| control.credential_expires_at_ms)
     }
+
+    /// Whether this laptop withdrew an enrollment that the gateway may have
+    /// committed without the laptop knowing. Nothing is owed to the gateway,
+    /// but only its owner can end the pairing it may hold.
+    #[must_use]
+    pub fn commitment_unknown(&self) -> bool {
+        self.side == Side::Laptop
+            && self.control.is_none()
+            && unknown_commitment_receipt(self.pairing_id, &self.enrollment_id)
+                .is_ok_and(|receipt| receipt == self.receipt)
+    }
+}
+
+/// The receipt of a withdrawn enrollment whose commitment is unknown.
+///
+/// No peer ever sees this receipt. Deriving it from the enrollment lets the
+/// saved withdrawal tell this case apart from a confirmed one, in a format
+/// that older builds read as well.
+fn unknown_commitment_receipt(pairing: PairId, enrollment: &Digest) -> Result<Digest> {
+    openshell_crypto::sha256(
+        &[
+            b"openshell tether: commitment unknown".as_slice(),
+            &pairing.0,
+            enrollment,
+        ]
+        .concat(),
+    )
+    .map_err(|_| RevocationError::Decision)
 }
 
 /// Record the owner's withdrawal of the saved pairing.
@@ -85,6 +113,11 @@ pub fn withdraw_with_receipt(
         return Err(RevocationError::Pairing);
     }
     let now_ms = crate::diagnostics::utc_now_ms().ok_or(RevocationError::Decision)?;
+    let commitment_unknown = matches!(
+        &record,
+        Record::Enrollment(enrollment)
+            if enrollment.commitment_unknown() && now_ms < enrollment.credential_expires_at_ms
+    );
     let (side, enrollment_id, leaf, control) = match record {
         Record::Grant(grant) => {
             let committed = !matches!(grant.phase, Phase::Issued | Phase::Prepared);
@@ -153,6 +186,7 @@ pub fn withdraw_with_receipt(
     let receipt = match peer_receipt {
         Some(receipt) if receipt != [0; 32] => receipt,
         Some(_) => return Err(RevocationError::Receipt),
+        None if commitment_unknown => unknown_commitment_receipt(id, &enrollment_id)?,
         None => openshell_crypto::random_bytes().map_err(|_| RevocationError::Decision)?,
     };
     let revoked = RevocationRecord {
@@ -533,6 +567,10 @@ mod tests {
             assert!(revoked.control.is_none());
             assert_eq!(revoked.dedicated_leaf_digest, leaf);
             assert_eq!(revoked.enrollment_id, enrollment.invitation_id);
+            // Asking again still tells whether the gateway may have committed.
+            let repeated = withdraw(&mut store, enrollment.pairing_id, 2).unwrap();
+            assert_eq!(repeated.receipt, revoked.receipt);
+            assert_eq!(repeated.commitment_unknown(), phase == Phase::Issued);
             // The laptop may enroll again at once.
             store.commit(Some(3), &invitation()).unwrap();
         }
@@ -572,6 +610,20 @@ mod tests {
         assert!(revoked.control.is_none());
         assert_eq!(revoked.dedicated_leaf_digest, Some([31; 32]));
         store.commit(Some(3), &invitation()).unwrap();
+
+        // An unknown commitment no longer matters once its credential expired.
+        let directory = owner_tempdir();
+        let mut store = Store::open(directory.path()).unwrap();
+        let issued = crate::state::EnrollmentRecord {
+            credential_expires_at_ms: 1,
+            ..enrollment(Phase::Issued)
+        };
+        store.commit(None, &invitation()).unwrap();
+        store
+            .commit(Some(1), &Record::Enrollment(issued.clone()))
+            .unwrap();
+        let revoked = withdraw(&mut store, issued.pairing_id, 2).unwrap();
+        assert!(!revoked.commitment_unknown());
     }
 
     #[test]

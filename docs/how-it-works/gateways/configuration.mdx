@@ -114,14 +114,17 @@ reports it as pending until the laptop confirms or the withdrawn credential
 expires. A laptop-side withdrawal closes local access immediately and reports
 pending confirmation until the gateway reconnects to
 `openshell tether listen --state-dir DIR` or the withdrawn credential expires.
-Run the same command again to check completion. After the expiry,
+Run the same command again to check completion. The command exits with code 3
+when it closed local access but the gateway may still hold the pairing, and
+with 0 when the withdrawal is complete. After the expiry,
 `openshell tether invite` can enroll the laptop again. Other credentials for
 the approved user remain valid.
 
 Before the gateway commits an enrollment, revoking it discards it on the
 laptop, and a new `openshell tether invite` replaces it once its invitation
 has expired. If the laptop cannot tell whether the gateway committed, the
-command says so, and the gateway owner must run `openshell tether revoke` too.
+command says so and exits with code 3. The gateway owner must then run
+`openshell tether revoke` on the gateway host.
 After the gateway commits, finish the enrollment by running
 `openshell tether invite --resume --state-dir DIR` while the gateway owner runs
 `openshell tether approve` again with the same invitation, even if that has
