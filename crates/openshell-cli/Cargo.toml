@@ -24,6 +24,7 @@ openshell-providers = { path = "../openshell-providers" }
 openshell-sdk = { path = "../openshell-sdk" }
 openshell-tui = { path = "../openshell-tui" }
 openshell-supervisor-middleware-builtins = { path = "../openshell-supervisor-middleware-builtins" }
+openshell-tether = { path = "../openshell-tether" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yml = { workspace = true }
@@ -90,6 +91,9 @@ workspace = true
 nix = { workspace = true, features = ["poll"] }
 
 [dev-dependencies]
+# Tests issue tether credentials from verified requests.
+openshell-crypto = { workspace = true, features = ["csr"] }
+tokio = { workspace = true, features = ["test-util"] }
 # Tests import the example profiles from providers/ the way an operator
 # would; the feature is test-only and never reaches a release binary.
 openshell-providers = { path = "../openshell-providers", features = ["example-profiles"] }
@@ -99,8 +103,7 @@ rcgen = { workspace = true }
 reqwest = { workspace = true }
 russh = { workspace = true }
 serde_json = { workspace = true }
-temp-env = "0.3"
-tokio = { workspace = true, features = ["test-util"] }
+temp-env = { version = "0.3", features = ["async_closure"] }
 tokio-stream = { workspace = true }
 url = { workspace = true }
 wiremock = "0.6"

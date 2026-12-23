@@ -1277,6 +1277,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-tether"
+version = "0.0.0"
+dependencies = [
+ "openshell-core",
+ "openshell-testkit",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2777,6 +2788,7 @@ dependencies = [
  "openshell-core",
  "openshell-crypto",
  "rcgen",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2836,6 +2848,7 @@ dependencies = [
  "serde",
  "sqlx",
  "thiserror 2.0.21",
+ "time",
  "tonic",
  "x509-parser",
 ]

@@ -56,6 +56,120 @@ preflight and gateway startup.
 
 `name` assigns an operator-facing identity to the gateway installation. Set it with `[openshell.gateway].name`, `--name`, or `OPENSHELL_GATEWAY_NAME`. It defaults to `openshell`; the Helm chart defaults it to the chart fullname so all replicas in one installation share a name. Chart fullnames are only unique within their Kubernetes namespace, so set `server.name` explicitly when one collector receives telemetry from multiple namespaces or clusters. This identity is independent of client-side gateway aliases, TLS names, and `gateway_jwt.gateway_id`.
 
+## Gateway Tether State
+
+Outbound gateway tethering is disabled unless `state_dir` is set in
+`[openshell.gateway.tether]`. The same setting can be supplied with
+`--tether-state-dir` or `OPENSHELL_TETHER_STATE_DIR`; those process overrides
+win over the TOML value. The path must be absolute and, on Unix, must already
+be an owner-only directory with mode `0700`. It holds a Unix control socket, so
+the operating system limits the length of its path. Configuration preflight
+validates the directory and its length without creating it or opening a tether
+socket. The gateway does not start if it cannot open that socket.
+
+On Linux or macOS, run `openshell tether invite` on the laptop, then run
+`openshell tether approve` on the gateway host as the gateway service owner.
+Approval requires an existing mTLS user certificate and displays the selected
+user, effective scope, laptop fingerprint, and routes for confirmation.
+`tether invite` prints the laptop's SHA-256 fingerprint. Confirm the approval
+only if `tether approve` displays the same fingerprint the laptop user reads out.
+Enrollment creates a named laptop profile and starts the foreground listener.
+If enrollment stops before publication, run
+`openshell tether invite --resume --state-dir DIR` as the original laptop user
+with the saved enrollment state. The command waits for the gateway until the
+invitation expires. Once the laptop has received its credential, the gateway may
+have committed the enrollment without the laptop knowing, so the command then
+waits until that credential expires. While `tether invite` waits, you can run
+`openshell tether status` and `openshell tether revoke` with the same state
+directory. Revoking ends the command and discards an invitation that no
+gateway has claimed.
+
+The laptop listener always binds the `--listen` address it enrolled with. A
+laptop that moves between networks should enroll with
+`--listen 0.0.0.0:PORT --allow-wildcard`, because a listener bound to one IP
+address cannot accept the gateway once the laptop loses that address.
+
+After enrollment, use `openshell tether listen --state-dir DIR` to restart the
+saved listener. A service manager can run that same foreground command without
+a terminal or a desktop login. Give the service account ownership of the
+listener state directory and capture stderr. Every line there starts with the
+UTC time. A message that repeats within 30 seconds is held back. Its last repeat
+appears when the 30 seconds end, with its own time and the number of repeats.
+Keep the registered client
+profile under the enrolling user's account.
+
+On the gateway host, use
+`openshell tether addresses --state-dir DIR --address HOST:PORT` to replace
+the dial list. Repeat `--address` in the desired order. The gateway keeps
+its current connection while it is healthy and uses the new list on reconnect.
+Approving the same invitation again also replaces the list.
+Run `openshell tether status --state-dir DIR -o json` as the service owner on
+either host to inspect the pairing and connection. The gateway reports its
+latest failure and next attempt while retrying. Run `openshell -g NAME status`
+from the laptop user profile to check gateway authentication separately.
+If the listener is stopped, check its service log for bind or state errors.
+If the gateway reports a verification failure, check the selected address
+against the approved laptop. A connected tether with failed user authentication
+points to the client's credentials or the gateway's current trust.
+
+macOS can block a program's access to the local network. A gateway on a Mac then
+reports the failure `connect` in `openshell tether status`, although other tools
+such as `nc` reach the laptop's port. Check the entry for the gateway in System
+Settings under **Privacy & Security > Local Network**, and look for blocked
+connections in the system log:
+
+```shell
+log show --last 5m --info --predicate 'eventMessage CONTAINS "local network blocked"'
+```
+
+One observed case is a gateway program without a bundle ID whose launching
+process had exited. Other causes are possible. Running the gateway from launchd
+as its own service avoids a dependence on the terminal that started it.
+
+Run `openshell tether revoke --state-dir DIR` as the service owner on either
+host to withdraw the pairing, even if the laptop profile has been removed.
+Gateway-side revocation immediately withdraws the dedicated credential. The
+gateway keeps dialing the laptop with backoff to deliver the withdrawal and
+reports it as pending until the laptop confirms or the withdrawn credential
+expires. If its final reply to a confirmed withdrawal may be lost, the gateway
+repeats it for up to 24 hours. A laptop-side withdrawal closes local access immediately and reports
+pending confirmation until the gateway reconnects to
+`openshell tether listen --state-dir DIR` or the withdrawn credential expires.
+Run the same command again to check completion. The command exits with code 3
+when it closed local access but the gateway may still hold the pairing, and
+with 0 when the withdrawal is complete. It exits with code 1 when nothing was
+withdrawn, for example because the directory holds no pairing. That includes a
+second `tether revoke` for an invitation that no gateway claimed, because the
+first one removed it. After the expiry,
+`openshell tether invite` can enroll the laptop again. Other credentials for
+the approved user remain valid.
+
+Before the gateway commits an enrollment, revoking it discards it on the
+laptop, and a new `openshell tether invite` replaces it once its invitation
+has expired. If the laptop cannot tell whether the gateway committed, the
+command says so and exits with code 3. The gateway owner must then run
+`openshell tether revoke` on the gateway host.
+After the gateway commits, finish the enrollment by running
+`openshell tether invite --resume --state-dir DIR` while the gateway owner runs
+`openshell tether approve` again with the same invitation, even if that has
+expired. If the approval reports an expired invitation, the gateway never
+committed, and the laptop needs a new invitation. Alternatively,
+revoke it: like any laptop-side withdrawal, it then waits for the gateway to
+reconnect to `openshell tether listen --state-dir DIR`. Once the dedicated
+credential expires, a new `openshell tether invite` replaces an enrollment that
+never finished.
+On the gateway, approving a new invitation replaces a withdrawn pairing, even
+when the laptop never confirmed the withdrawal.
+
+The gateway revalidates the approved user certificate against its current
+client trust. The pairing ends when the certificate approved for it expires,
+or 90 days after approval if that is sooner. Renewing the certificate with the
+same subject and public key keeps the pairing working until then. To continue
+past that point, run `openshell tether revoke --state-dir DIR` on both hosts
+and enroll the laptop again with the renewed certificate. Neither host waits
+for the other to confirm the withdrawal of an expired pairing. A new user key
+requires a new approval.
+
 ## Drop-In Configs
 
 The gateway merges `*.toml` drop-in configs from a directory over the base file. Use drop-in configs to customize a package-seeded `gateway.toml` without editing it. Set the directory with `--config-dir` or `OPENSHELL_GATEWAY_CONFIG_DIR`. When you do not set it, the gateway uses `gateway.d` next to the base file if that directory exists. An explicit directory must exist. A `gateway.d` that exists but is not a readable directory, such as a dangling symlink or a regular file, stops the gateway instead of being skipped, so overrides are never dropped silently. Set `--config-dir` or `OPENSHELL_GATEWAY_CONFIG_DIR` to an empty value to turn drop-in configs off, which also ignores a broken `gateway.d`. The gateway reads only files whose names end in lowercase `.toml` and ignores everything else without a message, so `10-tls.TOML` and `override.conf` have no effect, and neither do hidden files.
@@ -497,6 +611,11 @@ operator_enabled = false # Opt-in: trusted OU=operator grants gateway-wide admin
 capture_setting_values = false # Opt-in: record setting values in mutation records.
 capture_exec_command = false # Opt-in: record exec command arguments in mutation records.
 capture_sandbox_labels = [] # Opt-in: record these sandbox label keys as tags of the sandbox.
+
+# Outbound gateway tether. It requires mTLS user authentication and an existing
+# directory with mode 0700. Omit this table to keep tethering disabled.
+# [openshell.gateway.tether]
+# state_dir = "/var/lib/openshell/tether"
 
 # OTLP export. Omit this table entirely to disable it.
 [openshell.gateway.otlp]

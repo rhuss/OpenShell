@@ -27,6 +27,7 @@ use openshell_core::{
 };
 use openshell_gateway_interceptors::{EvaluationContext, GatewayInterceptorRuntime};
 use prost::Message;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -211,10 +212,17 @@ const MAX_INTERCEPTED_GRPC_BODY_SIZE: usize = MAX_GRPC_DECODE_SIZE + 5;
 /// the relay caps rather than by the transport.
 const MAX_HTTP2_CONCURRENT_STREAMS: u32 = 1024;
 
+/// Revalidates the identity behind a connection's client certificate before
+/// each request. `None` refuses the request.
+pub type PeerIdentityCheck =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Option<Identity>> + Send + Sync>;
+
 /// Multiplexed gRPC/HTTP service.
 #[derive(Clone)]
 pub struct MultiplexService {
     state: Arc<ServerState>,
+    peer_identity_check: Option<PeerIdentityCheck>,
+    tether_restricted: bool,
 }
 
 impl MultiplexService {
@@ -226,7 +234,20 @@ impl MultiplexService {
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
     pub fn new(state: Arc<ServerState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            peer_identity_check: None,
+            tether_restricted: false,
+        }
+    }
+
+    /// Restrict this clone to tether-carried, authenticated gRPC requests.
+    #[must_use]
+    #[cfg(unix)]
+    pub(crate) fn into_tether_service(mut self, check: PeerIdentityCheck) -> Self {
+        self.tether_restricted = true;
+        self.peer_identity_check = Some(check);
+        self
     }
 
     /// Serve a connection, routing to gRPC or HTTP based on content-type.
@@ -345,7 +366,7 @@ impl MultiplexService {
         );
         let authz_policy = self.state.config.oidc.as_ref().map(AuthzPolicy::from);
         let authenticator_chain = build_authenticator_chain(&self.state);
-        let grpc_service = AuthGrpcRouter::with_peer_identity(
+        let mut grpc_service = AuthGrpcRouter::with_peer_identity(
             GrpcRouter::new(openshell, reflection)
                 .with_sandbox_updates(sandbox_updates)
                 .with_discovery(discovery_service),
@@ -373,6 +394,8 @@ impl MultiplexService {
                 .as_slice()
                 .into(),
         );
+        // Set before the `/mcp` endpoint copies the caller resolution.
+        grpc_service.peer_identity_check = self.peer_identity_check.clone();
         let caller_authenticator = self
             .state
             .config
@@ -409,6 +432,9 @@ impl MultiplexService {
         let http_service = request_id_middleware!(http_service);
 
         let mut service = MultiplexedService::new(grpc_service, http_service);
+        if self.tether_restricted {
+            service = service.with_tether_restriction();
+        }
         service.state = Some(self.state.clone());
 
         let mut builder = Builder::new(TokioExecutor::new());
@@ -1344,6 +1370,7 @@ pub struct AuthGrpcRouter<S> {
     authz_policy: Option<AuthzPolicy>,
     /// mTLS peer identity extracted from the TLS handshake.
     peer_identity: Option<Identity>,
+    peer_identity_check: Option<PeerIdentityCheck>,
     peer_certificate_sha256: Option<String>,
     mtls_auth_enabled: bool,
     allow_unauthenticated_users: bool,
@@ -1378,6 +1405,7 @@ impl<S> AuthGrpcRouter<S> {
             authenticator_chain,
             authz_policy,
             peer_identity,
+            peer_identity_check: None,
             peer_certificate_sha256: None,
             mtls_auth_enabled,
             allow_unauthenticated_users,
@@ -1434,6 +1462,7 @@ impl<S> AuthGrpcRouter<S> {
         CallerAuthenticator {
             authenticator_chain: self.authenticator_chain.clone(),
             peer_identity: self.peer_identity.clone(),
+            peer_identity_check: self.peer_identity_check.clone(),
             mtls_auth_enabled: self.mtls_auth_enabled,
             allow_unauthenticated_users: self.allow_unauthenticated_users,
             operator: self.operator.clone(),
@@ -1451,6 +1480,7 @@ impl<S> AuthGrpcRouter<S> {
 pub struct CallerAuthenticator {
     authenticator_chain: Option<AuthenticatorChain>,
     peer_identity: Option<Identity>,
+    peer_identity_check: Option<PeerIdentityCheck>,
     mtls_auth_enabled: bool,
     allow_unauthenticated_users: bool,
     operator: Option<OperatorPrincipal>,
@@ -1465,6 +1495,31 @@ impl CallerAuthenticator {
         self.connection_source
     }
 
+    /// The identity of the verified client certificate. A connection with a
+    /// [`PeerIdentityCheck`] revalidates it for each request and is refused
+    /// once it no longer holds.
+    async fn current_peer_identity(
+        &self,
+        headers: &http::HeaderMap,
+        path: &str,
+    ) -> Result<Option<Cow<'_, Identity>>, tonic::Status> {
+        let Some(check) = &self.peer_identity_check else {
+            return Ok(self.peer_identity.as_ref().map(Cow::Borrowed));
+        };
+        let Some(identity) = check().await else {
+            audit::emit_authentication_failure(
+                path,
+                &RequestOrigin::new(self.connection_source, headers),
+                Some(AuthMechanism::Mtls),
+                AuthFailureReason::StaleIdentity,
+            );
+            return Err(tonic::Status::unauthenticated(
+                "tether user evidence is no longer valid",
+            ));
+        };
+        Ok(Some(Cow::Owned(identity)))
+    }
+
     /// Resolve the caller of `path` from `headers` and the connection, or the
     /// status to refuse it with. Authentication failures are audited here.
     pub async fn authenticate(
@@ -1474,7 +1529,8 @@ impl CallerAuthenticator {
     ) -> Result<Principal, tonic::Status> {
         // Borrowed: only the branch that builds a principal copies anything.
         let chain = self.authenticator_chain.as_ref();
-        let peer_identity = self.peer_identity.as_ref();
+        let current = self.current_peer_identity(headers, path).await?;
+        let peer_identity = current.as_deref();
         let mtls_auth_enabled = self.mtls_auth_enabled;
         let allow_unauthenticated_users = self.allow_unauthenticated_users;
         let operator = self.operator.clone();
@@ -1637,6 +1693,13 @@ where
 
             // Health probes and reflection — truly unauthenticated.
             if oidc::is_unauthenticated_method(&path) {
+                // A tether answers nothing for a user whose evidence expired.
+                if let Err(status) = caller_authenticator
+                    .current_peer_identity(req.headers(), &path)
+                    .await
+                {
+                    return Ok(status_response(status));
+                }
                 return inner.ready().await?.call(req).await;
             }
 
@@ -1745,6 +1808,7 @@ pub struct MultiplexedService<G, H> {
     grpc: G,
     http: H,
     state: Option<Arc<ServerState>>,
+    tether_restricted: bool,
 }
 
 impl<G, H> MultiplexedService<G, H> {
@@ -1755,7 +1819,15 @@ impl<G, H> MultiplexedService<G, H> {
             grpc,
             http,
             state: None,
+            tether_restricted: false,
         }
+    }
+
+    /// Restrict the multiplexer to tether gRPC admission.
+    #[must_use]
+    pub(crate) fn with_tether_restriction(mut self) -> Self {
+        self.tether_restricted = true;
+        self
     }
 }
 
@@ -1801,6 +1873,19 @@ where
                 };
                 Ok(response.map(|body| BoxBody(body.map_err(Into::into).boxed_unsync())))
             });
+        }
+
+        if self.tether_restricted {
+            let path = req.uri().path().to_string();
+            if !tether_request_allowed(&path, req.headers(), is_grpc) {
+                return Box::pin(async move {
+                    let response: Response<tonic::body::Body> = tonic::Status::permission_denied(
+                        "tether connections accept only known user gRPC methods",
+                    )
+                    .into_http();
+                    Ok(response.map(|body| BoxBody(body.map_err(Into::into).boxed_unsync())))
+                });
+            }
         }
 
         if is_grpc {
@@ -1918,6 +2003,36 @@ fn normalize_http_path(path: &str) -> &'static str {
         p if p.starts_with("/auth/") => "/auth",
         _ => "unknown",
     }
+}
+
+/// Restrict tether admission to methods available to ordinary user calls, plus
+/// health. Reflection, internal, supervisor, peer, unknown, and browser routes
+/// are rejected before authentication and dispatch.
+fn tether_grpc_method_allowed(path: &str) -> bool {
+    if path.starts_with(REFLECTION_PATH_PREFIX) {
+        return false;
+    }
+    if path == "/openshell.v1.OpenShell/Health" || path.starts_with("/grpc.health.v1.Health/") {
+        return true;
+    }
+    crate::auth::method_authz::lookup(path)
+        .is_some_and(|_| crate::auth::method_authz::is_user_callable(path))
+}
+
+/// Whether a tether stream may reach the ordinary gRPC router.
+pub fn tether_request_allowed(path: &str, headers: &http::HeaderMap, is_grpc: bool) -> bool {
+    if !is_grpc
+        || headers.contains_key(http::header::AUTHORIZATION)
+        || headers.contains_key(http::header::UPGRADE)
+        || headers.get(http::header::CONNECTION).is_some_and(|value| {
+            value
+                .to_str()
+                .is_ok_and(|value| value.to_ascii_lowercase().contains("upgrade"))
+        })
+    {
+        return false;
+    }
+    tether_grpc_method_allowed(path)
 }
 
 /// Extract an [`Identity`] from the peer certificates presented during a TLS
@@ -4697,6 +4812,58 @@ mod tests {
                     .expect("signing key"),
             )
             .expect("legacy token")
+        }
+
+        /// `/mcp` resolves its callers with a copy of the router's
+        /// authenticator, so a user whose evidence expired is refused there too.
+        #[tokio::test]
+        async fn tether_identity_check_covers_every_caller() {
+            let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let check: PeerIdentityCheck = {
+                let valid = valid.clone();
+                Arc::new(move || {
+                    let valid = valid.load(Ordering::SeqCst);
+                    Box::pin(async move { valid.then(|| mtls_identity("checked-user")) })
+                })
+            };
+            let (recorder, seen) = PrincipalRecorder::new();
+            let mut router = AuthGrpcRouter::with_peer_identity(
+                recorder,
+                None,
+                None,
+                Some(mtls_identity("handshake-user")),
+                true,
+                false,
+            );
+            router.peer_identity_check = Some(check);
+            let mcp = router.caller_authenticator();
+            let list = "/openshell.v1.OpenShell/ListSandboxes";
+            let health = "/openshell.v1.OpenShell/Health";
+
+            let response = router.call(empty_request(list)).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let Some(Principal::User(user)) = seen.lock().unwrap().take() else {
+                panic!("expected a user principal");
+            };
+            assert_eq!(user.identity.subject, "checked-user");
+            assert!(
+                mcp.authenticate(&http::HeaderMap::new(), "/mcp")
+                    .await
+                    .is_ok()
+            );
+
+            valid.store(false, Ordering::SeqCst);
+            for path in [list, health] {
+                let response = router.call(empty_request(path)).await.unwrap();
+                let status = tonic::Status::from_header_map(response.headers()).unwrap();
+                assert_eq!(status.code(), tonic::Code::Unauthenticated, "{path}");
+            }
+            assert!(seen.lock().unwrap().is_none());
+            let refused = mcp
+                .authenticate(&http::HeaderMap::new(), "/mcp")
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::Unauthenticated);
         }
 
         #[tokio::test]

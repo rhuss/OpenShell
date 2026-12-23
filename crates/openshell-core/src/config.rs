@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroI64, NonZeroU64};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -293,13 +293,13 @@ impl SpiffeBrokerConfig {
         let endpoint = self.endpoint_for_node(Some("127.0.0.1"))?;
         let endpoint = url::Url::parse(&endpoint)
             .map_err(|_| "spiffe_broker.endpoint must be an HTTPS endpoint")?;
-        let socket = std::path::Path::new(&self.workload_api_socket_path);
+        let socket = Path::new(&self.workload_api_socket_path);
         let valid_socket = socket.is_absolute()
             && !self.workload_api_socket_path.ends_with('/')
             && socket.file_name().is_some()
             && socket
                 .parent()
-                .is_some_and(|parent| parent != std::path::Path::new("/"))
+                .is_some_and(|parent| parent != Path::new("/"))
             && self.workload_api_socket_path.trim() == self.workload_api_socket_path
             && !self
                 .workload_api_socket_path
@@ -406,6 +406,12 @@ pub struct Config {
 
     /// Optional details gateway mutation records capture.
     pub audit: GatewayAuditConfig,
+
+    /// Absolute owner-only directory for outbound gateway tether state.
+    ///
+    /// `None` keeps tethering disabled. On Unix, the directory must already
+    /// exist with mode `0700` and be owned by the gateway process account.
+    pub tether_state_dir: Option<PathBuf>,
 
     /// Gateway-minted sandbox JWT configuration. When `Some`, the gateway
     /// loads the signing key from disk and accepts gateway-issued sandbox
@@ -1404,6 +1410,7 @@ impl Config {
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],
             mtls_auth: MtlsAuthConfig::default(),
             audit: GatewayAuditConfig::default(),
+            tether_state_dir: None,
             gateway_jwt: None,
             spiffe_broker: None,
             database_url: String::new(),
@@ -1672,6 +1679,110 @@ impl Config {
     pub const fn with_websocket_tunnel(mut self, enabled: bool) -> Self {
         self.enable_websocket_tunnel = enabled;
         self
+    }
+}
+
+/// Why a path fails the owner-only state directory checks.
+#[derive(Debug, thiserror::Error)]
+pub enum OwnerOnlyDirError {
+    #[error("path must be absolute without '.' or '..' components")]
+    Path,
+    #[error("path must be an existing directory")]
+    NotDirectory,
+    #[error("directory must be owned by the current account")]
+    Owner,
+    #[error("directory must have mode 0700")]
+    Mode,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Check that `path` is absolute, names a final component, and contains no
+/// `.` or `..` components.
+pub fn validate_owner_only_dir_path(path: &Path) -> Result<(), OwnerOnlyDirError> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return Err(OwnerOnlyDirError::Path);
+    }
+    Ok(())
+}
+
+/// Check that `path` passes [`validate_owner_only_dir_path`] and is an
+/// existing non-symlink directory owned by the effective user with mode
+/// `0700`. Nothing is created or changed.
+#[cfg(unix)]
+pub fn validate_owner_only_dir(path: &Path) -> Result<(), OwnerOnlyDirError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    validate_owner_only_dir_path(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(OwnerOnlyDirError::NotDirectory);
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(OwnerOnlyDirError::Owner);
+    }
+    if metadata.permissions().mode() & 0o777 != 0o700 {
+        return Err(OwnerOnlyDirError::Mode);
+    }
+    Ok(())
+}
+
+/// Name of the owner control socket inside a tether state directory.
+pub const TETHER_CONTROL_SOCKET: &str = "control.sock";
+
+/// Validate the gateway tether state directory without creating anything.
+///
+/// Tethering is disabled when `path` is `None`. A set directory must pass
+/// [`validate_owner_only_dir`] and leave room for the path of its control
+/// socket, which the operating system limits. This is deliberately read-only so package
+/// preflight can validate operator provisioning without reserving sockets or
+/// writing state.
+pub fn validate_tether_state_dir(path: Option<&Path>) -> crate::Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let error = |error: OwnerOnlyDirError| match error {
+        OwnerOnlyDirError::Path => crate::Error::config(
+            "gateway tether state_dir must be an absolute path without '.' or '..' components",
+        ),
+        OwnerOnlyDirError::NotDirectory => {
+            crate::Error::config("gateway tether state_dir must be an existing directory")
+        }
+        OwnerOnlyDirError::Owner => {
+            crate::Error::config("gateway tether state_dir must be owned by the gateway account")
+        }
+        OwnerOnlyDirError::Mode => {
+            crate::Error::config("gateway tether state_dir must have mode 0700")
+        }
+        OwnerOnlyDirError::Io(error) => crate::Error::from(error),
+    };
+
+    #[cfg(unix)]
+    {
+        validate_owner_only_dir(path).map_err(error)?;
+        let socket = path.join(TETHER_CONTROL_SOCKET);
+        std::os::unix::net::SocketAddr::from_pathname(socket).map_err(|_| {
+            crate::Error::config(
+                "gateway tether state_dir is too long for its control socket; use a shorter path",
+            )
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        validate_owner_only_dir_path(path).map_err(error)?;
+        Err(crate::Error::config(
+            "gateway tethering is only supported on Unix in this release",
+        ))
     }
 }
 
@@ -2419,6 +2530,70 @@ mod tests {
             Config::new(None).with_metrics_tls(tls.clone()).metrics_tls,
             Some(tls)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tether_config_validates_owner_only_state_directory() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let parent = tempfile::tempdir().unwrap();
+        let valid = parent.path().join("tether");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&valid)
+            .unwrap();
+        super::validate_tether_state_dir(None).unwrap();
+        super::validate_tether_state_dir(Some(&valid)).unwrap();
+        assert!(!valid.join("state.json").exists());
+        assert!(!valid.join(".lock").exists());
+
+        for path in [
+            PathBuf::from("tether"),
+            parent.path().join("..").join("tether"),
+            PathBuf::from("/"),
+        ] {
+            assert!(matches!(
+                super::validate_owner_only_dir(&path),
+                Err(super::OwnerOnlyDirError::Path)
+            ));
+            assert!(super::validate_tether_state_dir(Some(&path)).is_err());
+        }
+
+        let permissive = parent.path().join("permissive");
+        std::fs::create_dir(&permissive).unwrap();
+        std::fs::set_permissions(&permissive, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            super::validate_owner_only_dir(&permissive),
+            Err(super::OwnerOnlyDirError::Mode)
+        ));
+        assert!(super::validate_tether_state_dir(Some(&permissive)).is_err());
+
+        // The directory itself is fine, but its control socket path is not.
+        let long = parent.path().join("t".repeat(110));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&long)
+            .unwrap();
+        super::validate_owner_only_dir(&long).unwrap();
+        let error = super::validate_tether_state_dir(Some(&long)).unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
+        assert!(std::fs::read_dir(&long).unwrap().next().is_none());
+
+        let linked = parent.path().join("linked");
+        std::os::unix::fs::symlink(&valid, &linked).unwrap();
+        assert!(matches!(
+            super::validate_owner_only_dir(&linked),
+            Err(super::OwnerOnlyDirError::NotDirectory)
+        ));
+        assert!(super::validate_tether_state_dir(Some(&linked)).is_err());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn tether_config_is_unsupported_outside_unix() {
+        let path = PathBuf::from("/var/lib/openshell/tether");
+        assert!(super::validate_tether_state_dir(Some(&path)).is_err());
     }
 
     #[test]

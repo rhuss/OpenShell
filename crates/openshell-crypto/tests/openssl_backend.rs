@@ -414,6 +414,46 @@ fn imported_ca_signs_with_openssl() {
     );
 }
 
+#[cfg(feature = "csr")]
+#[test]
+fn tether_proof_and_usage() {
+    init_openssl();
+    let key = pki::generate_keypair().unwrap();
+    let request = pki::create_request(&key).unwrap();
+    let verified = pki::verify_request(&request).unwrap();
+    let now_ms: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap();
+    let chain = pki::issue_client(&verified, "openssl-user", now_ms + 3_600_000).unwrap();
+    pki::verify_dedicated_client_certificate(
+        &chain.leaf_der,
+        &chain.issuer_der,
+        &key,
+        "openssl-user",
+    )
+    .unwrap();
+    let issuer = openssl::x509::X509::from_der(&chain.issuer_der).unwrap();
+    let leaf = openssl::x509::X509::from_der(&chain.leaf_der).unwrap();
+    assert!(leaf.verify(&issuer.public_key().unwrap()).unwrap());
+    let (_, parsed_leaf) = x509_parser::parse_x509_certificate(&chain.leaf_der).unwrap();
+    assert!(!parsed_leaf.is_ca());
+    let other = pki::generate_keypair().unwrap();
+    assert!(
+        pki::verify_dedicated_client_certificate(
+            &chain.leaf_der,
+            &chain.issuer_der,
+            &other,
+            "openssl-user",
+        )
+        .is_err()
+    );
+    assert!(pki::secret_matches(&[7; 32], &[7; 32]));
+    assert!(!pki::secret_matches(&[7; 32], &[8; 32]));
+}
+
 #[test]
 fn malformed_hmac_signatures_are_rejected() {
     init_openssl();

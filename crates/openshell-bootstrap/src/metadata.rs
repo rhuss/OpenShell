@@ -10,6 +10,15 @@ use openshell_core::paths::ensure_parent_dir_restricted;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+mod client_profile;
+
+#[cfg(unix)]
+pub use client_profile::{
+    ClientMaterial, ProfileReservation, StagedProfile, load_client_material,
+    reserve_client_profile, stage_reserved_client_profile, sync_client_profile,
+};
+
 /// Gateway metadata stored for CLI endpoint resolution and authentication.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayMetadata {
@@ -610,7 +619,11 @@ mod tests {
 
     /// Run the assertions in a child with isolated user and system roots.
     /// `user` and `OPENSHELL_SYSTEM_GATEWAY_DIR` at the system config root,
-    fn with_tmp_xdg_and_system(user: &Path, system: &Path, f: impl FnOnce(&Path, &Path)) {
+    pub(super) fn with_tmp_xdg_and_system(
+        user: &Path,
+        system: &Path,
+        f: impl FnOnce(&Path, &Path),
+    ) {
         crate::test_environment::Environment::new()
             .set("XDG_CONFIG_HOME", user)
             .set(crate::paths::SYSTEM_GATEWAY_DIR_ENV, system)
@@ -623,7 +636,7 @@ mod tests {
     }
 
     /// Write a `<gateways-dir>/<name>/metadata.json` file for the given endpoint.
-    fn write_system_metadata(dir: &Path, name: &str, endpoint: &str) {
+    pub(super) fn write_system_metadata(dir: &Path, name: &str, endpoint: &str) {
         let gw_dir = dir.join(name);
         std::fs::create_dir_all(&gw_dir).unwrap();
         let meta = GatewayMetadata {
