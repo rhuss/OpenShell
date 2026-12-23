@@ -137,7 +137,10 @@ pending confirmation until the gateway reconnects to
 `openshell tether listen --state-dir DIR` or the withdrawn credential expires.
 Run the same command again to check completion. The command exits with code 3
 when it closed local access but the gateway may still hold the pairing, and
-with 0 when the withdrawal is complete. After the expiry,
+with 0 when the withdrawal is complete. It exits with code 1 when nothing was
+withdrawn, for example because the directory holds no pairing. That includes a
+second `tether revoke` for an invitation that no gateway claimed, because the
+first one removed it. After the expiry,
 `openshell tether invite` can enroll the laptop again. Other credentials for
 the approved user remain valid.
 

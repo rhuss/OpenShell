@@ -49,7 +49,9 @@ pub enum TetherCommand {
     /// enrollment that still waits for the gateway.
     ///
     /// Exits with 0 when the withdrawal is complete, and with 3 when local
-    /// access is closed but the gateway may still hold the pairing.
+    /// access is closed but the gateway may still hold the pairing. Exits with 1
+    /// when nothing was withdrawn, also because the directory holds no pairing or
+    /// invitation. That is the case when an unclaimed invitation is revoked again.
     Revoke {
         /// Absolute path to the saved gateway or laptop pairing directory.
         #[arg(long, value_name = "DIR")]

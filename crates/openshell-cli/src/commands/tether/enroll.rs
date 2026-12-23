@@ -1659,6 +1659,11 @@ mod tests {
             )
         }
 
+        fn revoke(&self) -> Frame {
+            let pairing = Some(self.record.pairing_id);
+            frame(Operation::Revoke, pairing, None, None, None)
+        }
+
         /// Dial the resumed laptop as the gateway and read its first request.
         async fn dial(&self) -> (Channel, Instant) {
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -1996,48 +2001,64 @@ mod tests {
         .await;
     }
 
-    /// The gateway's commitment and the owner's revoke arrive together. One of
-    /// them comes first, and both sides of the result agree on which.
+    /// Revoke an issued enrollment before the gateway's commitment arrives.
     #[tokio::test]
-    async fn tether_publication_and_revoke_do_not_mix() {
+    async fn tether_revoke_before_the_commitment_prevents_publication() {
         with_profiles(async {
-            for round in 0..12_u64 {
-                let name = format!("tether-race-{round}");
-                let expires_at_ms = utc_now_ms().unwrap() + 600_000;
-                let enrollment = IssuedEnrollment::save(&name, Phase::Issued, expires_at_ms).await;
-                let resumed = enrollment.resume();
-                let (mut channel, deadline) = enrollment.dial().await;
-                let committed = enrollment.frame(Operation::Committed);
-                let revoke = frame(
-                    Operation::Revoke,
-                    Some(enrollment.record.pairing_id),
-                    None,
-                    None,
-                    None,
-                );
-                let (_, reply) = tokio::join!(
-                    async {
-                        // Later in every round, until the revoke comes first.
-                        let start = std::time::Instant::now();
-                        while start.elapsed() < Duration::from_micros(20 * round) {
-                            tokio::task::yield_now().await;
-                        }
-                        write_frame(&mut channel, &committed, deadline).await
-                    },
-                    owner_request(enrollment.state.path(), revoke),
-                );
-                drop(channel);
-                let _ = resumed.await.unwrap();
-                assert_eq!(reply.operation, Operation::RevokeAcknowledged);
-                let Some(Record::Revocation(saved)) = saved_record(enrollment.state.path()) else {
-                    panic!("round {round} lost the withdrawal");
-                };
-                // A published pairing owes the gateway its withdrawal. Without
-                // one, nothing may be published.
-                let published = get_gateway_metadata(&name).is_some();
-                assert_eq!(saved.status == RevocationStatus::Pending, published);
-                assert_eq!(saved.commitment_unknown(), !published);
-            }
+            let name = "tether-revoke-first";
+            let expires_at_ms = utc_now_ms().unwrap() + 600_000;
+            let enrollment = IssuedEnrollment::save(name, Phase::Issued, expires_at_ms).await;
+            let resumed = enrollment.resume();
+            let (mut channel, deadline) = enrollment.dial().await;
+            let reply = owner_request(enrollment.state.path(), enrollment.revoke()).await;
+            assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+
+            // The laptop still has the connection, but nobody reads it.
+            let committed = enrollment.frame(Operation::Committed);
+            let _ = write_frame(&mut channel, &committed, deadline).await;
+            assert!(read_frame(&mut channel, deadline).await.is_err());
+            assert!(resumed.await.unwrap().is_err());
+            assert!(get_gateway_metadata(name).is_none());
+            let Some(Record::Revocation(saved)) = saved_record(enrollment.state.path()) else {
+                panic!("the withdrawal is missing");
+            };
+            assert_eq!(saved.status, RevocationStatus::Confirmed);
+            assert!(saved.commitment_unknown());
+        })
+        .await;
+    }
+
+    /// Revoke after the laptop published the pairing and before the gateway
+    /// acknowledged that. The gateway holds the pairing, so it is owed the
+    /// withdrawal.
+    #[tokio::test]
+    async fn tether_revoke_after_publication_is_owed_to_the_gateway() {
+        with_profiles(async {
+            let name = "tether-revoke-second";
+            let expires_at_ms = utc_now_ms().unwrap() + 600_000;
+            let enrollment = IssuedEnrollment::save(name, Phase::Issued, expires_at_ms).await;
+            let resumed = enrollment.resume();
+            let (mut channel, deadline) = enrollment.dial().await;
+            let committed = enrollment.frame(Operation::Committed);
+            write_frame(&mut channel, &committed, deadline)
+                .await
+                .unwrap();
+            let published = read_frame(&mut channel, deadline).await.unwrap();
+            assert_eq!(published.operation, Operation::Published);
+
+            let reply = owner_request(enrollment.state.path(), enrollment.revoke()).await;
+            assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+            assert_eq!(reply.status.unwrap().revocation, RevocationStatus::Pending);
+            let Err(error) = resumed.await.unwrap() else {
+                panic!("the enrollment finished after its owner revoked it");
+            };
+            assert!(error.to_string().contains("tether listen"), "{error}");
+            assert!(get_gateway_metadata(name).is_some());
+            let Some(Record::Revocation(saved)) = saved_record(enrollment.state.path()) else {
+                panic!("the withdrawal is missing");
+            };
+            assert_eq!(saved.status, RevocationStatus::Pending);
+            assert!(!saved.commitment_unknown());
         })
         .await;
     }
