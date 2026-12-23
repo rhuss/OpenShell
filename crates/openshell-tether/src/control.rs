@@ -331,7 +331,8 @@ fn requires_live_owner(operation: Operation) -> bool {
 fn handle_stopped(store: &mut Store, command: Frame) -> Result<Frame> {
     match command.operation {
         Operation::StatusRequest => {
-            let record = observed_record(store)?;
+            let now_ms = crate::diagnostics::utc_now_ms().unwrap_or(i64::MAX);
+            let record = observed_record(store, now_ms)?;
             Ok(inspect_response(&command, record.as_ref()))
         }
         Operation::Revoke => revoke_stopped(store, command),

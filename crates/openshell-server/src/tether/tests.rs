@@ -1174,13 +1174,20 @@ fn withdrawal_events(capture: &openshell_ocsf::test_support::OcsfCapture) -> Vec
         .collect()
 }
 
+async fn wait_until_removed(path: &Path) {
+    while path.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
-async fn tether_final_reply_is_repeated_for_a_day_at_most() {
+async fn tether_final_reply_is_repeated_with_a_limit() {
     let capture = openshell_ocsf::test_support::OcsfCapture::default();
     let _capture = capture.install();
-    let laptop = Laptop::new().await;
+    let mut laptop = Laptop::new().await;
     let directory = owner_tempdir();
-    let confirmed_at_ms = now_ms().unwrap() - DAY_MS + 2_000;
+    let hour_ms = DAY_MS / 24;
+    let confirmed_at_ms = now_ms().unwrap() - DAY_MS + hour_ms;
     save_unproven_delivery(directory.path(), &laptop.grant, confirmed_at_ms);
     let worker = Worker::start(directory.path()).await;
 
@@ -1189,35 +1196,123 @@ async fn tether_final_reply_is_repeated_for_a_day_at_most() {
     let retrying = status(directory.path()).await.status.unwrap();
     assert_eq!(retrying.state, Phase::Revoked);
     assert_eq!(retrying.expires_at, Some(confirmed_at_ms + DAY_MS));
-
-    bounded(async {
-        while directory.path().join(DELIVERY_FILE).exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(now_ms().unwrap() >= confirmed_at_ms + DAY_MS);
-    while tokio::time::timeout(Duration::from_millis(100), laptop.listener.accept())
-        .await
-        .is_ok()
-    {}
-    // Another start does not begin again.
     worker.stop().await;
-    let worker = Worker::start(directory.path()).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), laptop.listener.accept())
-            .await
-            .is_err()
+    assert_eq!(
+        withdrawal_events(&capture),
+        ["tether_withdrawal_reply_retry_started"]
     );
+
+    // The time ran out while the gateway was stopped. It does not dial again,
+    // but it says that the retry is over.
+    let directory = owner_tempdir();
+    save_unproven_delivery(
+        directory.path(),
+        &laptop.grant,
+        now_ms().unwrap() - DAY_MS - hour_ms,
+    );
+    laptop.listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = Worker::start(directory.path()).await;
+    bounded(wait_until_removed(&directory.path().join(DELIVERY_FILE))).await;
     let ended = status(directory.path()).await.status.unwrap();
     assert_eq!(ended.state, Phase::Revoked);
     assert_eq!(ended.expires_at, None);
+    worker.stop().await;
+    assert_eq!(
+        withdrawal_events(&capture)[1..],
+        ["tether_withdrawal_reply_retry_ended: time_limit"]
+    );
+}
+
+#[tokio::test]
+async fn tether_reply_retry_does_not_depend_on_the_clock() {
+    let capture = openshell_ocsf::test_support::OcsfCapture::default();
+    let _capture = capture.install();
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    // The clock was ten days ahead when the laptop confirmed.
+    let confirmed_at_ms = now_ms().unwrap() + 10 * DAY_MS;
+    let saved = save_unproven_delivery(directory.path(), &laptop.grant, confirmed_at_ms);
+    // Refuse every attempt at once.
+    drop(laptop.listener);
+    let worker = Worker::start(directory.path()).await;
+    let end = status(directory.path()).await.status.unwrap().expires_at;
+    assert!(end.unwrap() <= now_ms().unwrap() + DAY_MS, "{end:?}");
+    // The saved time stays, because the clock may be wrong now instead.
+    assert_eq!(saved_json(directory.path(), DELIVERY_FILE), saved);
+
+    // Only the timers move on. The wall clock never reaches the end.
+    tokio::time::pause();
+    let started = Instant::now();
+    while directory.path().join(DELIVERY_FILE).exists() {
+        assert!(
+            started.elapsed() < Duration::from_hours(30),
+            "the retry outlived its limit"
+        );
+        tokio::time::sleep(Duration::from_mins(1)).await;
+    }
+    let waited = started.elapsed();
+    tokio::time::resume();
+    assert!(
+        waited >= Duration::from_hours(23) && waited <= Duration::from_hours(25),
+        "{waited:?}"
+    );
     worker.stop().await;
     assert_eq!(
         withdrawal_events(&capture),
         [
             "tether_withdrawal_reply_retry_started",
             "tether_withdrawal_reply_retry_ended: time_limit",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn tether_unsaved_confirmation_still_gets_its_reply() {
+    if rustix::process::geteuid().is_root() {
+        // Directory permissions do not bind root, so the save cannot fail.
+        return;
+    }
+    let capture = openshell_ocsf::test_support::OcsfCapture::default();
+    let _capture = capture.install();
+    let laptop = Laptop::new().await;
+    let directory = owner_tempdir();
+    commit_grant(directory.path(), &laptop.grant);
+    let worker = Worker::start(directory.path()).await;
+    let mode = |mode| {
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let revoke = laptop_revoke(&laptop.grant);
+    let peer = laptop.session().await;
+    let notice = bounded(peer.control(revoke.clone())).await.unwrap();
+    let proof = Frame {
+        operation: Operation::RevokeAcknowledged,
+        ..notice
+    };
+
+    // The laptop confirms while the gateway cannot save anything. The gateway
+    // must not answer what it has not saved.
+    mode(0o500);
+    assert!(bounded(peer.control(proof.clone())).await.is_err());
+    peer.shutdown().await;
+    assert!(withdrawal_events(&capture).is_empty());
+    mode(0o700);
+
+    // It saves the confirmation later and still gives the final reply.
+    let peer = laptop.session().await;
+    let notice = bounded(peer.control(revoke)).await.unwrap();
+    assert_eq!(notice.operation, Operation::RevokeAcknowledged);
+    let reply = bounded(peer.control(proof)).await.unwrap();
+    assert_eq!(reply.operation, Operation::RevokeAcknowledged);
+    bounded(peer.closed()).await;
+    peer.shutdown().await;
+    bounded(wait_until_removed(&directory.path().join(DELIVERY_FILE))).await;
+    worker.stop().await;
+    assert_eq!(
+        withdrawal_events(&capture),
+        [
+            "tether_withdrawal_confirmed",
+            "tether_withdrawal_reply_retry_started",
+            "tether_withdrawal_reply_retry_ended: delivered",
         ]
     );
 }
