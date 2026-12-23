@@ -1428,7 +1428,7 @@ pub(crate) async fn run_server(
     state.tls_acceptor.store(tls_acceptor.clone().map(Arc::new));
 
     #[cfg(unix)]
-    let tether_worker = tether::spawn_gateway(&state, shutdown_rx.clone())?;
+    let tether_worker = tether::spawn_gateway(&state, shutdown_rx.clone()).await?;
 
     let enable_loopback_service_http = config.service_routing.enable_loopback_service_http;
     let listener_task = tokio::spawn(serve_gateway_listener(

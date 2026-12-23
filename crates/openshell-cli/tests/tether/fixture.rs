@@ -77,7 +77,11 @@ impl Fixture {
             ..Default::default()
         };
         sandbox.set_phase(SandboxPhase::Ready as i32);
-        let fixture_gateway = TetherGateway::start(gateway_config.clone(), sandbox.clone()).await?;
+        let fixture_gateway = Box::pin(TetherGateway::start(
+            gateway_config.clone(),
+            sandbox.clone(),
+        ))
+        .await?;
         let gateway = tokio::spawn(serve_sandbox(fixture_gateway, key));
 
         let (network, local) = free_pair().await?;

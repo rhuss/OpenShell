@@ -11,6 +11,9 @@ bounded HTTP/2 streams. Public gateway RPCs stay on the existing gRPC API.
   holds the dedicated gateway client certificate and key. The gateway's inner
   TLS acceptor verifies that certificate and applies the user's current
   authorization. The direct gateway listener uses its ordinary trust roots.
+- A local program without a credential cannot take the last client slots, because
+  the gateway drops the oldest unfinished handshake first. One that reconnects in
+  a tight loop can still push out a client during its handshake.
 - An authenticated control exchange reconciles publication or withdrawal before
   the transport accepts client streams. Withdrawal is durable. A disconnected
   client stream ends with its connection and is never replayed.

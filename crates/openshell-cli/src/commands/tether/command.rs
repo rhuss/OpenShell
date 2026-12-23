@@ -12,7 +12,7 @@ use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use openshell_tether::control::{AddressUpdateRequest, ApprovalPreview, ApproveRequest, request};
 use openshell_tether::routes::Routes;
-use openshell_tether::store::{Store, StoreError};
+use openshell_tether::store::Store;
 use openshell_tether::wire::{Frame, Operation, Phase, RevocationStatus, Side};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -182,24 +182,11 @@ async fn replace_addresses(directory: &Path, addresses: &[String]) -> Result<()>
     Ok(())
 }
 
-/// Time for which a new owner waits for the state directory. A command such
-/// as `tether status` holds it briefly while no owner runs.
-const STORE_WAIT: Duration = Duration::from_secs(1);
-
 async fn open_store(path: &Path) -> Result<Store> {
-    let deadline = Instant::now() + STORE_WAIT;
-    loop {
-        match Store::open(path) {
-            Err(StoreError::AlreadyLocked) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            result => {
-                return result
-                    .into_diagnostic()
-                    .wrap_err("failed to open tether state directory");
-            }
-        }
-    }
+    Store::open_when_free(path)
+        .await
+        .into_diagnostic()
+        .wrap_err("failed to open tether state directory")
 }
 
 async fn invite(input: InviteArgs) -> Result<()> {
