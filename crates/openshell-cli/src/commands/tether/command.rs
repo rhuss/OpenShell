@@ -18,7 +18,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use super::enroll::{FreshInvite, InviteMode, enroll_laptop};
 use super::listener::run_listener;
-use super::log::report;
+use super::log::{self, report};
 use super::staging::discard_revoked;
 use super::status::{self, TetherStatusOutput, fingerprint};
 
@@ -131,7 +131,11 @@ const GATEWAY_UNCONFIRMED: i32 = 3;
 pub async fn run_tether(command: TetherCommand) -> Result<i32> {
     let done = match command {
         TetherCommand::Revoke { state_dir } => return revoke(&state_dir).await,
-        TetherCommand::Invite(input) => invite(input).await,
+        TetherCommand::Invite(input) => {
+            let result = invite(input).await;
+            log::finish();
+            result
+        }
         TetherCommand::Approve(input) => approve(input).await,
         TetherCommand::Addresses {
             state_dir,
@@ -149,13 +153,17 @@ pub async fn run_tether(command: TetherCommand) -> Result<i32> {
 
 /// Run the listener. Its errors go to its log like everything else it writes.
 async fn listen(directory: &Path) -> i32 {
-    let result = async { Box::pin(run_listener(open_store(directory).await?)).await };
-    let Err(error) = result.await else {
-        return 0;
+    let listener = async { Box::pin(run_listener(open_store(directory).await?)).await };
+    let result = tokio::select! {
+        result = listener => result,
+        never = log::write_held_back() => match never {},
     };
-    let causes: Vec<_> = error.chain().map(ToString::to_string).collect();
-    report(&format!("Tether listener failed: {}", causes.join(": ")));
-    1
+    if let Err(error) = &result {
+        let causes: Vec<_> = error.chain().map(ToString::to_string).collect();
+        report(&format!("Tether listener failed: {}", causes.join(": ")));
+    }
+    log::finish();
+    i32::from(result.is_err())
 }
 
 async fn replace_addresses(directory: &Path, addresses: &[String]) -> Result<()> {
@@ -240,6 +248,7 @@ async fn invite(input: InviteArgs) -> Result<()> {
     // Enrollment released its state, socket and ports. Drop the credentials
     // before replacing the process.
     drop(saved);
+    log::finish();
     let executable = std::env::current_exe().into_diagnostic()?;
     Err(std::process::Command::new(executable)
         .args(["tether", "listen", "--state-dir"])

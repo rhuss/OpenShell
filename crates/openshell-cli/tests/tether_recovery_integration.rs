@@ -99,6 +99,50 @@ async fn tether_lost_publication_ack() -> Result<()> {
     Ok(())
 }
 
+/// The messages of the listener log. Its lines are in the order of their times.
+fn ordered_messages(log: &str) -> Vec<&str> {
+    let lines: Vec<_> = log
+        .lines()
+        .map(|line| line.split_once(' ').unwrap_or((line, "")))
+        .collect();
+    assert!(lines.windows(2).all(|pair| pair[0].0 <= pair[1].0), "{log}");
+    lines.into_iter().map(|(_, message)| message).collect()
+}
+
+/// A flapping connection must not leave an outdated state at the end of the log,
+/// neither in a running listener nor in one that stops.
+#[tokio::test]
+async fn tether_listener_log_ends_with_the_real_state() -> Result<()> {
+    let mut fixture = Fixture::paired().await?;
+    for stop in [true, false] {
+        fixture.stop_listener().await?;
+        fixture.start_listener().await?;
+        fixture.wait_authenticated().await?;
+        fixture.close_tethers().await?;
+        fixture.wait_authenticated().await?;
+        let flapped = Instant::now();
+        if stop {
+            fixture.stop_listener().await?;
+        }
+        loop {
+            let log = fixture.listener_log();
+            let messages = ordered_messages(&log);
+            if messages
+                .last()
+                .is_some_and(|last| last.starts_with("Tether gateway connected. (repeats: "))
+            {
+                break;
+            }
+            ensure!(
+                !stop && flapped.elapsed() < Duration::from_secs(33),
+                "{log}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    Ok(())
+}
+
 async fn fresh_ssh(fixture: &Fixture) -> Result<()> {
     let ssh_config = fixture
         .run(&["-g", GATEWAY, "sandbox", "ssh-config", "demo"])
