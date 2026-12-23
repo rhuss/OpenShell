@@ -67,8 +67,11 @@ Use `tether listen --state-dir DIR` to restart the saved listener. On the
 gateway host, use `tether addresses --state-dir DIR --address HOST:PORT` to
 replace its destinations. Repeat `--address` to set the dial order. Run
 `tether revoke --state-dir DIR` as the owner of either saved pairing directory.
-If the laptop reports pending confirmation, leave its listener available for
-the gateway to reconnect and retry the command to check completion.
+Exit code 3 means that local access is closed but the gateway may still hold
+the pairing. If the laptop reports pending confirmation, leave its listener
+available for the gateway to reconnect and retry the command to check
+completion. If the gateway may have committed an unfinished enrollment, the
+gateway service owner must revoke on the gateway host.
 Use `tether status --state-dir DIR -o json` as the service owner on either
 host to inspect the local pairing and connection. Use `openshell -g NAME status`
 as the laptop user to check gateway authentication.

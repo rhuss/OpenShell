@@ -12,7 +12,6 @@ use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use openshell_tether::control::{AddressUpdateRequest, ApprovalPreview, ApproveRequest, request};
 use openshell_tether::routes::Routes;
-use openshell_tether::state::Record;
 use openshell_tether::store::Store;
 use openshell_tether::wire::{Frame, Operation, Phase, RevocationStatus, Side};
 use tokio::signal::unix::{SignalKind, signal};
@@ -46,6 +45,9 @@ pub enum TetherCommand {
         output: TetherStatusOutput,
     },
     /// Revoke the saved pairing and its dedicated gateway credential.
+    ///
+    /// Exits with 0 when the withdrawal is complete, and with 3 when local
+    /// access is closed but the gateway may still hold the pairing.
     Revoke {
         /// Absolute path to the saved gateway or laptop pairing directory.
         #[arg(long, value_name = "DIR")]
@@ -119,8 +121,14 @@ pub struct ApproveArgs {
     addresses: Vec<String>,
 }
 
-pub async fn run_tether(command: TetherCommand) -> Result<()> {
-    match command {
+/// Exit code of a revoke that closed local access while the gateway may still
+/// hold the pairing. Failures exit with 1 and invalid command lines with 2.
+const GATEWAY_UNCONFIRMED: i32 = 3;
+
+/// Run a tether command and return the exit code of the process.
+pub async fn run_tether(command: TetherCommand) -> Result<i32> {
+    let done = match command {
+        TetherCommand::Revoke { state_dir } => return revoke(&state_dir).await,
         TetherCommand::Invite(input) => invite(input).await,
         TetherCommand::Approve(input) => approve(input).await,
         TetherCommand::Addresses {
@@ -135,8 +143,8 @@ pub async fn run_tether(command: TetherCommand) -> Result<()> {
         TetherCommand::Listen { state_dir } => {
             Box::pin(run_listener(open_store(&state_dir)?)).await
         }
-        TetherCommand::Revoke { state_dir } => revoke(&state_dir).await,
-    }
+    };
+    done.map(|()| 0)
 }
 
 async fn replace_addresses(directory: &Path, addresses: &[String]) -> Result<()> {
@@ -294,18 +302,8 @@ async fn approve(input: ApproveArgs) -> Result<()> {
     Ok(())
 }
 
-/// Whether the laptop state in `directory` is an enrollment whose commitment
-/// the gateway may have saved without the laptop knowing.
-fn commitment_unknown(directory: &Path) -> bool {
-    Store::open_existing(directory)
-        .and_then(|store| store.read())
-        .is_ok_and(|record| {
-            matches!(record, Some(Record::Enrollment(enrollment)) if enrollment.commitment_unknown())
-        })
-}
-
-async fn revoke(directory: &Path) -> Result<()> {
-    let commitment_unknown = commitment_unknown(directory);
+/// Withdraw the pairing and return the exit code for its outcome.
+async fn revoke(directory: &Path) -> Result<i32> {
     let response = revoke_local(directory).await?;
     let status = response
         .status
@@ -319,18 +317,18 @@ async fn revoke(directory: &Path) -> Result<()> {
                     || "the withdrawn credential expires".to_owned(),
                     |expiry| expiry.to_string(),
                 );
-            Err(miette!(
-                "Local tether access closed. Withdrawal pending gateway confirmation. Keep openshell tether listen --state-dir DIR running until the gateway reconnects. After {expiry}, openshell tether invite can enroll again."
-            ))
+            eprintln!(
+                "Local tether access closed. Withdrawal pending gateway confirmation, so the gateway may still hold the pairing. Keep openshell tether listen --state-dir DIR running until the gateway reconnects. After {expiry}, openshell tether invite can enroll again."
+            );
+            Ok(GATEWAY_UNCONFIRMED)
         }
         (_, RevocationStatus::Pending | RevocationStatus::Confirmed) => {
-            println!("Tether pairing revoked.");
-            if commitment_unknown {
-                eprintln!(
-                    "The gateway may already have committed this enrollment. Ask its owner to run openshell tether revoke on the gateway host as well."
-                );
+            if let Some(message) = response.message {
+                eprintln!("Local tether access closed. {message}");
+                return Ok(GATEWAY_UNCONFIRMED);
             }
-            Ok(())
+            println!("Tether pairing revoked.");
+            Ok(0)
         }
         _ => Err(miette!("tether owner did not confirm withdrawal")),
     }

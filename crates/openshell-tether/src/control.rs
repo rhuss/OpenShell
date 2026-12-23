@@ -102,6 +102,10 @@ pub struct AddressUpdateRequest {
     pub addresses: Vec<String>,
 }
 
+/// Owner message about a withdrawn enrollment that the gateway may have
+/// committed. The reply to a revoke carries a message only in this case.
+pub const COMMITMENT_UNKNOWN: &str = "The gateway may still hold the pairing, because it may have committed this enrollment. Ask its owner to run openshell tether revoke on the gateway host. A new enrollment is possible at once.";
+
 /// Wait after a failed accept, so running out of descriptors does not keep
 /// the owner's loop busy.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -339,6 +343,9 @@ pub fn inspect_response(command: &Frame, record: Option<&Record>) -> Frame {
         }
         Some(Record::Revocation(revoked)) => {
             status.expires_at = revoked.delivery_expires_at_ms();
+            frame.message = revoked
+                .commitment_unknown()
+                .then(|| COMMITMENT_UNKNOWN.into());
         }
         None => {}
     }
@@ -460,7 +467,9 @@ pub fn revoke_stopped(store: &mut Store, command: Frame) -> Result<Frame> {
     }
     let revoked = withdraw(store, pairing, generation)?;
     let mut reply = revoked.frame(Operation::RevokeAcknowledged);
-    reply.status = inspect_response(&command, Some(&Record::Revocation(revoked))).status;
+    let inspection = inspect_response(&command, Some(&Record::Revocation(revoked)));
+    reply.status = inspection.status;
+    reply.message = inspection.message;
     Ok(reply)
 }
 

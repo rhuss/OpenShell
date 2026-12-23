@@ -112,6 +112,10 @@ pub(super) fn render(frame: &Frame, output: TetherStatusOutput) -> Result<String
     {
         lines.push(format!("Enrollment  {}", BASE64_STANDARD.encode(id)));
     }
+    if let Some(message) = &frame.message {
+        lines.push(message.clone());
+        return Ok(lines.join("\n"));
+    }
     lines.push(
         match status.state {
             Phase::Stopped if status.side == openshell_tether::Side::Laptop => {
