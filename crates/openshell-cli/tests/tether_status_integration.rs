@@ -364,6 +364,33 @@ async fn tether_listener_log_carries_the_time() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tether_listener_log_names_no_key_path() -> Result<()> {
+    let mut fixture = Fixture::paired().await?;
+    fixture.stop_listener().await?;
+    let state = fixture.path().join("lap");
+    let root = fixture.path().to_str().context("fixture path")?.to_owned();
+
+    // A key that belongs to someone else, and a leftover that is in the way.
+    std::fs::write(state.join("user-key.pem"), "someone else's key")?;
+    fixture.start_listener().await?;
+    fixture.wait_listener_connected().await?;
+    let warned = fixture.listener_log();
+    fixture.stop_listener().await?;
+    std::fs::remove_file(state.join("user-key.pem"))?;
+    std::fs::create_dir(state.join(".user-key.pem.tmp"))?;
+    let failed = fixture
+        .run(&["tether", "listen", "--state-dir", state.to_str().unwrap()])
+        .await?;
+    assert_eq!(failed.status.code(), Some(1));
+    let failed = String::from_utf8(failed.stderr)?;
+    for (log, name) in [(warned, "user-key.pem"), (failed, ".user-key.pem.tmp")] {
+        assert!(log.contains(name), "{log}");
+        assert!(!log.contains(&root), "{log}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn tether_diagnosis() -> Result<()> {
     let gateway_audit = GatewayAudit::default();
     tracing::subscriber::set_global_default(

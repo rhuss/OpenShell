@@ -167,8 +167,7 @@ pub(super) fn reconcile_published(
     }
     if exists(&path) && !matches_leaf(&path, &saved.published_leaf) {
         warn(&format!(
-            "{} does not belong to this tether pairing. Move it before giving another account access to this directory.",
-            path.display()
+            "{STAGING_KEY} in the state directory does not belong to this tether pairing. Move it before giving another account access to this directory."
         ));
         return Ok(());
     }
@@ -186,13 +185,15 @@ pub(super) fn remove(path: &Path) -> Result<()> {
     }
 }
 
+/// Remove a key file. The listener logs the error, and its log holds no key
+/// paths, so the error names the file without its directory.
 fn remove_file(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
             Err(error).into_diagnostic().wrap_err_with(|| {
                 format!(
-                    "failed to remove the staged tether user key {}; remove it and run the command again",
-                    path.display()
+                    "failed to remove the staged tether user key {} in the state directory; remove it and run the command again",
+                    path.file_name().unwrap_or_default().display()
                 )
             })
         }
@@ -234,5 +235,5 @@ fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to sync {}", path.display()))
+        .wrap_err("failed to save a change to the tether state directory")
 }

@@ -93,8 +93,9 @@ After enrollment, use `openshell tether listen --state-dir DIR` to restart the
 saved listener. A service manager can run that same foreground command without
 a terminal or a desktop login. Give the service account ownership of the
 listener state directory and capture stderr. Every line there starts with the
-UTC time. A message that repeats within 30 seconds is counted, and the next line
-with it carries the count. Keep the registered client
+UTC time. A message that repeats within 30 seconds is held back. Its last repeat
+appears when the 30 seconds end, with its own time and the number of repeats.
+Keep the registered client
 profile under the enrolling user's account.
 
 On the gateway host, use
