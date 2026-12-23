@@ -109,6 +109,68 @@ async fn tether_clean_home() -> Result<()> {
     Ok(())
 }
 
+/// Local programs without a credential can open the laptop's client port. They
+/// must neither lock out an authorized client nor end an open session.
+#[tokio::test]
+async fn tether_unfinished_clients_do_not_block_users() -> Result<()> {
+    let fixture = Fixture::paired().await?;
+    let config = successful(
+        fixture
+            .run(&["-g", GATEWAY, "sandbox", "ssh-config", "demo"])
+            .await?,
+    )?;
+    let ssh_config = fixture.path().join("sandbox-ssh.conf");
+    std::fs::write(&ssh_config, config)?;
+    let mut ssh = fixture
+        .program("ssh")
+        .arg("-F")
+        .arg(&ssh_config)
+        .args(["-T", "-o", "BatchMode=yes", "openshell-demo.default"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = ssh.stdin.take().context("SSH stdin")?;
+    let mut output = BufReader::new(ssh.stdout.take().context("SSH stdout")?);
+    let mut echo = async |line: &str| -> Result<()> {
+        input.write_all(line.as_bytes()).await?;
+        let mut reply = String::new();
+        tokio::time::timeout(Duration::from_secs(15), output.read_line(&mut reply)).await??;
+        ensure!(reply == line, "{reply:?}");
+        Ok(())
+    };
+    echo("before\n").await?;
+
+    // Neither kind of client ever closes its connection.
+    for greeting in [&b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"[..], b""] {
+        let mut strangers = Vec::new();
+        for _ in 0..40 {
+            let mut socket = connect_tcp_nodelay_best_effort(fixture.local_address()).await?;
+            socket.write_all(greeting).await?;
+            strangers.push(socket);
+        }
+        // Well inside the time after which the gateway gives up a handshake.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let reply = fixture
+                .run(&["-g", GATEWAY, "whoami", "-o", "json"])
+                .await?;
+            if reply.status.success() {
+                break;
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "clients that sent {greeting:?} locked the user out: {}",
+                String::from_utf8_lossy(&reply.stderr)
+            );
+        }
+        echo("still-open\n").await?;
+        drop(strangers);
+    }
+    assert_eq!(fixture.active_tethers.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn tether_concurrent_clients() -> Result<()> {
     if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
