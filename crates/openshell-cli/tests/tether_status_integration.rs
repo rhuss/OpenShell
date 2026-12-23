@@ -214,6 +214,10 @@ async fn tether_invite_answers_its_owner() -> Result<()> {
     assert_eq!(revoked.status.code(), Some(0), "{}", output_text(&revoked));
     assert!(output_text(&revoked).contains("Tether invitation revoked."));
     assert_eq!(fixture.wait_invite_exit().await?, Some(1));
+    // Nothing is left to revoke, which reads like a wrong directory.
+    let again = revoke_laptop(&fixture).await?;
+    assert_eq!(again.status.code(), Some(1));
+    assert!(output_text(&again).contains("no saved tether pairing"));
     let log = fixture.listener_log();
     assert!(log.contains("revoked"), "{log}");
     assert!(!fixture.path().join("lap/user-key.pem").exists());
