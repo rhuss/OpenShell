@@ -166,6 +166,7 @@ let
     config-push = dockerBases;
     corporate-proxy = containerBases;
     driver-config = containerBases;
+    gateway-tether = dockerBases;
     ipv6 = k3sBases;
     keycloak = containerBases ++ k3sBases;
     mcp-conformance = [ "ubuntu-k3s" ];

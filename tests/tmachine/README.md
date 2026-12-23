@@ -260,6 +260,16 @@ binary go under `artifacts/binaries/<musl target>/`. Use `gatewayOverrideFile`
 for gateway drop-ins as in [config-push.nix](features/config-push.nix).
 k3s uses Helm values instead.
 
+The `features/gateway-tether` row runs only by hand, because no Core workflow
+builds such a gateway. Stage a gateway that contains both the Docker driver and
+the tether, and the other `binaries` installer inputs, then run:
+
+```shell
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite features/gateway-tether --environment ubuntu-docker-rootful-gateway-tether \
+  --installer binaries
+```
+
 ## Common commands
 
 ```shell

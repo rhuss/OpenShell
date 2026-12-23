@@ -32,7 +32,7 @@ struct Installer {
     /// The installer runs the standalone Kubernetes compute driver, a binary
     /// only some callers build, so its rows run only when asked for.
     kubernetes_driver: bool,
-    /// The installer needs a compute driver supplied by the Desktop build.
+    /// The installer needs a gateway that contains a Desktop compute driver.
     desktop_driver: bool,
 }
 
