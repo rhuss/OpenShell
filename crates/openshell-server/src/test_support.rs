@@ -829,7 +829,8 @@ impl TetherGateway {
         )?);
         state.tls_acceptor.store(Some(Arc::new(acceptor)));
         let (shutdown, rx) = tokio::sync::watch::channel(false);
-        let worker = crate::tether::spawn_gateway(&state, rx)?
+        let worker = crate::tether::spawn_gateway(&state, rx)
+            .await?
             .ok_or_else(|| anyhow::anyhow!("missing tether state directory"))?;
         Ok(Self {
             _shutdown: shutdown,

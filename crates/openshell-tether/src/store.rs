@@ -14,6 +14,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use thiserror::Error;
 
 use crate::state::{
@@ -29,6 +30,7 @@ const DELIVERY_FILE: &str = "withdrawal-delivery.json";
 const LOCK_FILE: &str = ".lock";
 const TEMPORARY_PREFIX: &str = ".state.json.";
 const TEMPORARY_SUFFIX: &str = ".tmp";
+const OPEN_WAIT: Duration = Duration::from_secs(1);
 
 type Result<T, E = StoreError> = std::result::Result<T, E>;
 
@@ -112,6 +114,22 @@ impl Store {
     pub fn open_existing(directory: &Path) -> Result<Self> {
         Self::validate_existing_directory(directory)?;
         Self::open(directory)
+    }
+
+    /// Open a state directory for a long-running owner.
+    ///
+    /// While no owner runs, commands such as `tether status` hold the directory
+    /// for a moment. This waits up to a second for them.
+    pub async fn open_when_free(directory: &Path) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + OPEN_WAIT;
+        loop {
+            match Self::open(directory) {
+                Err(StoreError::AlreadyLocked) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Open a state directory, creating it if it does not exist.

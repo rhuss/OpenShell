@@ -125,6 +125,11 @@ impl Session {
         }
     }
 
+    /// Client streams this session can still accept.
+    pub fn free_client_slots(&self) -> usize {
+        self.client_permits.available_permits()
+    }
+
     pub async fn open(channel: Channel, role: Side, commit_receipt: [u8; 32]) -> Result<Self> {
         Self::open_io(channel, role, commit_receipt).await
     }

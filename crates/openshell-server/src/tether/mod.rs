@@ -40,7 +40,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use enroll::{GatewayInvitation, confirm_publication, enroll_gateway, publication_ack};
-use ingress::{EvidenceCheck, MAX_PENDING_HANDSHAKES, PendingHandshakes, serve_client};
+use ingress::{EvidenceCheck, PendingHandshakes, RESERVED_CLIENT_SLOTS, serve_client};
 use status::GatewayDiagnostics;
 
 /// Start the owner control socket and outbound worker if the gateway has a
@@ -48,14 +48,14 @@ use status::GatewayDiagnostics;
 ///
 /// The socket is bound before this returns, so a gateway whose owner could
 /// not manage its tether does not start.
-pub fn spawn_gateway(
+pub async fn spawn_gateway(
     state: &Arc<ServerState>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Option<JoinHandle<()>>> {
     let Some(state_dir) = &state.config.tether_state_dir else {
         return Ok(None);
     };
-    let store = Store::open(state_dir).map_err(|error| {
+    let store = Store::open_when_free(state_dir).await.map_err(|error| {
         Error::config(format!("failed to open tether state directory: {error}"))
     })?;
     let control = Control::bind(&store)
@@ -1160,7 +1160,7 @@ impl GatewayWorker {
                             continue;
                         }
                     };
-                    let (handshake, dropped) = handshakes.admit();
+                    let (handshake, dropped) = handshakes.admit(session.free_client_slots());
                     if dropped
                         && client_failures
                             .lock()
@@ -1168,7 +1168,7 @@ impl GatewayWorker {
                             .should_emit(FailureKind::ResourceExhausted, Instant::now())
                     {
                         tracing::warn!(
-                            "tether dropped the oldest client without a finished TLS handshake: {MAX_PENDING_HANDSHAKES} were already waiting"
+                            "tether dropped the oldest client without a finished TLS handshake: fewer than {RESERVED_CLIENT_SLOTS} client slots were free"
                         );
                     }
                     let state = self.state.clone();
