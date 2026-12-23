@@ -8,12 +8,13 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::ValueEnum;
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_tether::control::inspect_response;
-use openshell_tether::diagnostics::{FailureLog, utc_now_ms};
-use openshell_tether::session::{MAX_CLIENT_STREAMS, SessionObservation};
+use openshell_tether::diagnostics::utc_now_ms;
+use openshell_tether::session::SessionObservation;
 use openshell_tether::state::Record;
 use openshell_tether::{FailureKind, Frame, Operation, PairId, Phase};
 use serde_json::Value;
-use tokio::time::Instant;
+
+use super::log::report;
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 pub enum TetherStatusOutput {
@@ -173,7 +174,6 @@ struct ListenerObservation {
     live: Option<SessionObservation>,
     last_connected_at: Option<i64>,
     last_error: Option<FailureKind>,
-    failures: FailureLog,
 }
 
 impl ListenerDiagnostics {
@@ -195,36 +195,11 @@ impl ListenerDiagnostics {
         let mut observed = self.observed.lock().unwrap();
         observed.live = None;
         observed.last_error = Some(failure);
-        if observed.failures.should_emit(failure, Instant::now()) {
-            let pair = pair.map_or_else(|| "unknown".into(), |pair| BASE64_STANDARD.encode(pair.0));
-            eprintln!("Tether listener failure {failure} for pairing {pair}.");
-        }
-    }
-
-    /// Report a local client that was closed because the session carries as
-    /// many streams as it can.
-    pub fn client_refused(&self) {
-        let mut observed = self.observed.lock().unwrap();
-        if observed
-            .failures
-            .should_emit(FailureKind::ResourceExhausted, Instant::now())
-        {
-            eprintln!(
-                "Tether listener refused a local client: all {MAX_CLIENT_STREAMS} streams are in use."
-            );
-        }
-    }
-
-    /// Report a withdrawal that could not be saved. The listener retries it
-    /// every second.
-    pub fn withdrawal_not_saved(&self, error: &impl std::fmt::Display) {
-        let mut observed = self.observed.lock().unwrap();
-        if observed
-            .failures
-            .should_emit(FailureKind::Internal, Instant::now())
-        {
-            eprintln!("Tether listener failed to save the withdrawal: {error}. Retrying.");
-        }
+        drop(observed);
+        let pair = pair.map_or_else(|| "unknown".into(), |pair| BASE64_STANDARD.encode(pair.0));
+        report(&format!(
+            "Tether listener failure {failure} for pairing {pair}."
+        ));
     }
 
     pub fn response(&self, command: &Frame, record: Option<&Record>) -> Frame {

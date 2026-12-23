@@ -6,6 +6,7 @@ mod candidates;
 mod command;
 pub mod enroll;
 pub mod listener;
+mod log;
 mod staging;
 mod status;
 

@@ -298,6 +298,71 @@ async fn tether_startup_faults_name_the_cause() -> Result<()> {
     Ok(())
 }
 
+/// Require a UTC time in front of every line and return the messages.
+fn log_messages(log: &str) -> Vec<&str> {
+    log.lines()
+        .map(|line| {
+            let (time, message) = line.split_once(' ').unwrap_or((line, ""));
+            assert_eq!(time.len(), "2026-01-01T00:00:00Z".len(), "{line:?}");
+            assert!(time.ends_with('Z'), "{line:?}");
+            time.parse::<jiff::Timestamp>().unwrap();
+            message
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn tether_listener_log_carries_the_time() -> Result<()> {
+    let mut fixture = Fixture::paired().await?;
+    fixture.stop_listener().await?;
+    fixture.start_listener().await?;
+    fixture.wait_listener_connected().await?;
+    let log = fixture.listener_log();
+    assert_eq!(
+        log_messages(&log),
+        [
+            "Tether listener waiting for gateway.",
+            "Tether gateway connected.",
+        ]
+    );
+
+    // A failed start is a log line as well.
+    let state = fixture.path().join("lap");
+    let failed = fixture
+        .run(&["tether", "listen", "--state-dir", state.to_str().unwrap()])
+        .await?;
+    assert_eq!(failed.status.code(), Some(1));
+    let error = String::from_utf8(failed.stderr)?;
+    assert_eq!(log_messages(&error).len(), 1, "{error}");
+    assert!(error.contains("already locked"), "{error}");
+
+    // The gateway never dials an expired pairing, so the listener says why it
+    // keeps waiting.
+    fixture.stop_gateway().await?;
+    fixture.stop_listener().await?;
+    let key = openshell_crypto::pki::generate_keypair()?;
+    let mut expired = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    expired.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    expired.not_after = rcgen::date_time_ymd(2021, 1, 1);
+    let expired = openshell_crypto::pki::self_signed(expired, &key)?;
+    fixture.replace_listener_leaf(expired.der().to_vec())?;
+    fixture.start_listener().await?;
+    let reports = |fixture: &Fixture| {
+        log_messages(&fixture.listener_log())
+            .iter()
+            .filter(|message| message.contains("credential expired"))
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while reports(&fixture) == 0 {
+        ensure!(Instant::now() < deadline, "{}", fixture.listener_log());
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(reports(&fixture), 1);
+    fixture.stop_listener().await
+}
+
 #[tokio::test]
 async fn tether_diagnosis() -> Result<()> {
     let gateway_audit = GatewayAudit::default();
@@ -312,7 +377,9 @@ async fn tether_diagnosis() -> Result<()> {
         .as_str()
         .context("invitation secret")?
         .to_owned();
-    let mut captured = Vec::new();
+    // The first entry is the output of the invitation command.
+    let mut captured = vec![fixture.listener_log()];
+    assert!(captured[0].contains("Tether invitation written"));
     let mut correct_diagnoses = 0;
 
     fixture.stop_listener().await?;
