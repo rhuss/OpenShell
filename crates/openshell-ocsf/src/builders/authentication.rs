@@ -208,6 +208,27 @@ mod tests {
     }
 
     #[test]
+    fn unmapped_fields_are_recorded() {
+        let ctx = test_sandbox_context();
+        let json = AuthenticationBuilder::new(
+            &ctx,
+            User::unidentified(),
+            Service::new("openshell-gateway"),
+        )
+        .auth_protocol_other("mtls")
+        .src_endpoint(Endpoint::from_name("openshell-tether"))
+        .unmapped("pairing_id", "AQID")
+        .unmapped("attempt", 2)
+        .build()
+        .to_json()
+        .unwrap();
+
+        validate_event(&json).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(json["unmapped"]["pairing_id"], "AQID");
+        assert_eq!(json["unmapped"]["attempt"], 2);
+    }
+
+    #[test]
     fn unidentified_user_is_a_named_placeholder() {
         let json = gateway_failure();
 

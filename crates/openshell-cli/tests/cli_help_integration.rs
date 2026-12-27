@@ -21,6 +21,27 @@ fn root_help_shows_top_level_commands() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn root_help_lists_tether_under_gateway_commands() {
+    let output = run_isolated(&["--help"]);
+    assert_eq!(output.code, 0, "openshell --help:\n{}", output.combined);
+    let gateway = output
+        .combined
+        .find("GATEWAY COMMANDS")
+        .expect("gateway commands section");
+    let additional = output
+        .combined
+        .find("ADDITIONAL COMMANDS")
+        .expect("additional commands section");
+    let tether = output.combined.find("tether:").expect("tether command");
+    assert!(
+        gateway < tether && tether < additional,
+        "{}",
+        output.combined
+    );
+}
+
 #[test]
 fn gateway_help_shows_registration_commands_and_omits_lifecycle_commands() {
     let output = run_isolated(&["gateway", "--help"]);

@@ -32,6 +32,8 @@ struct Installer {
     /// The installer runs the standalone Kubernetes compute driver, a binary
     /// only some callers build, so its rows run only when asked for.
     kubernetes_driver: bool,
+    /// The installer needs a gateway that contains a Desktop compute driver.
+    desktop_driver: bool,
 }
 
 /// What a row runs: the `run` flags of the same names.
@@ -78,6 +80,8 @@ pub struct Select<'a> {
     pub family: Option<&'a str>,
     /// Include the rows whose installer needs the Kubernetes driver binary.
     pub kubernetes_driver: bool,
+    /// Include the rows whose installer needs a Desktop compute driver.
+    pub desktop_driver: bool,
 }
 
 /// One job of the GitHub Actions matrix. The workflow passes `suite`,
@@ -102,7 +106,9 @@ impl Select<'_> {
         let in_family = self.family.is_none_or(|family| {
             suite.family == family || suite.family.starts_with(&format!("{family}/"))
         });
-        in_family && (!installer.kubernetes_driver || self.kubernetes_driver)
+        in_family
+            && (!installer.kubernetes_driver || self.kubernetes_driver)
+            && (!installer.desktop_driver || self.desktop_driver)
     }
 }
 

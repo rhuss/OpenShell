@@ -54,6 +54,7 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-spiffe/` | SPIFFE identity types | Dependency-light SPIFFE ID mapping and claim parsing |
 | `crates/openshell-spire/` | SPIRE adapter | Gateway-owned SPIFFE Broker API client that issues and verifies stable sandbox JWT-SVIDs; implements the sandbox identity provider interface in `openshell-core` |
 | `crates/openshell-tui/` | Terminal UI | Ratatui-based dashboard for monitoring |
+| `crates/openshell-tether/` | Gateway tether | Private outbound tether protocol, state, transport, and bounded stream primitives |
 | `crates/openshell-driver-launch/` | Driver launch protocol | `DriverLaunch` `GetLaunchInfo`/`Configure` service and the `Deferred` wrapper for launched compute drivers |
 | `crates/openshell-driver-sdk/` | Launched-driver SDK | Stdin table reader, start-up exit codes, staged network-trust loader, telemetry and admission conversion, and gateway context |
 | `crates/openshell-driver-kubernetes-secrets/` | Kubernetes Secrets credential driver | In-process `CredentialDriver` backend for OpenShell-managed K8s Secret storage |

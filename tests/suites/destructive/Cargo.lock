@@ -2426,6 +2426,7 @@ dependencies = [
  "openshell-core",
  "openshell-crypto",
  "rcgen",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2485,6 +2486,7 @@ dependencies = [
  "serde",
  "sqlx",
  "thiserror 2.0.21",
+ "time",
  "tonic",
  "x509-parser",
 ]

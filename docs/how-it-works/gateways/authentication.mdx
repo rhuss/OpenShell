@@ -211,6 +211,18 @@ The connection flow:
 5. When mTLS user authentication is enabled, the gateway maps the verified certificate subject to a user principal.
 6. The gateway authorizes the gRPC method.
 
+### Outbound tether
+
+Outbound tether enrollment requires an existing mTLS user and explicit approval
+from the gateway service owner. The approval preview shows the selected
+user's effective scope. The laptop receives a dedicated client certificate,
+and gateway requests use the approved user's current permissions.
+
+The listener uses separate transport credentials. Keep the dedicated user
+certificate and key in the enrolling user's profile. Check the pairing with
+`openshell tether status --state-dir DIR` as the service owner, and check user
+authentication separately with `openshell -g NAME status`.
+
 ### mTLS Operators
 
 An operator mTLS certificate authenticates an operator application or user as

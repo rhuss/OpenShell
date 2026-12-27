@@ -269,10 +269,13 @@ malformed metadata, and subject names that rcgen cannot represent without loss
 (including repeated attribute OIDs and multi-valued RDNs).
 Parsing does not establish trust or verify signatures; the proxy separately
 checks certificate/key matching through the selected TLS backend.
-rcgen's `x509-parser` feature stays disabled: in 0.14.10 it also compiles CSR
-verification that requires AWS-LC or Ring. No fork or fallback backend is needed
-for CA import, and the parser's former Ring exception is removed from `deny.toml`.
-The standalone facade also excludes AWS-LC when default features are disabled.
+rcgen's `x509-parser` feature is enabled only by the optional `csr` feature: in
+0.14.10 it also compiles CSR verification that requires AWS-LC or Ring. `csr`
+provides `pki::verify_request` for tether enrollment and verifies through
+x509-parser's AWS-LC support. No fork or fallback backend is needed for CA
+import, and the parser's former Ring exception is removed from `deny.toml`.
+The standalone facade excludes AWS-LC when default features and `csr` are
+disabled.
 The build-time Z3 archive downloader retains the narrowly allowed Rustls/Ring
 wrappers in `deny.toml`; context capabilities do not attest build tools.
 

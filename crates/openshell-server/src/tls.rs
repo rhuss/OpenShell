@@ -42,6 +42,16 @@ pub struct TlsAcceptor {
     reload_spawned: Arc<AtomicBool>,
 }
 
+impl std::fmt::Debug for TlsAcceptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsAcceptor")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("client_ca_path", &self.client_ca_path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TlsAcceptor {
     /// Create a new TLS acceptor from certificate and key files.
     ///
@@ -131,6 +141,36 @@ impl TlsAcceptor {
     #[must_use]
     pub fn acceptor(&self) -> tokio_rustls::TlsAcceptor {
         tokio_rustls::TlsAcceptor::from(self.config.load_full())
+    }
+
+    /// Build an inner tether acceptor using the current gateway identity.
+    ///
+    /// The acceptor serves the certificate resolver of the active
+    /// configuration, so it follows reloads without reading key files. Unlike
+    /// the gateway listener, it trusts only the public issuer from one active
+    /// tether grant and always requires a matching client certificate. The
+    /// gateway's ordinary client CA is deliberately not used.
+    pub fn tether_acceptor(
+        &self,
+        public_client_issuer: &[u8],
+    ) -> Result<tokio_rustls::TlsAcceptor> {
+        let resolver = self.config.load().cert_resolver.clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(public_client_issuer.to_vec()))
+            .map_err(|error| Error::tls(format!("invalid tether client issuer: {error}")))?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            openshell_crypto::tls::configuration_provider(),
+        )
+        .build()
+        .map_err(|error| Error::tls(format!("invalid tether client trust: {error}")))?;
+        let mut config = openshell_crypto::tls::try_server_builder()
+            .map_err(|error| Error::tls(format!("failed to build tether TLS config: {error}")))?
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(resolver);
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
     }
 
     /// Spawn a background worker that watches the parent directories of the
